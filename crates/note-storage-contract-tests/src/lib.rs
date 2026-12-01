@@ -1,5 +1,6 @@
 mod attachment_operations;
 mod bulk_labels;
+mod directories;
 mod embedding;
 mod notes;
 mod org;
@@ -48,4 +49,5 @@ pub(crate) fn unit(axis: usize) -> Vec<f32> {
     vector
 }
 
+pub use directories::run_virtual_directories_contract;
 pub use settings::run_sync_records;

@@ -11,16 +11,21 @@ pub trait NoteMutationNotifier: Send + Sync {
     fn note_mutated(&self);
 }
 
+pub trait DirectoryMutationNotifier: Send + Sync {
+    fn directory_mutated(&self);
+}
+
 /// Shared storage and embedding dependencies constructed at the application composition root.
 /// Passed explicitly through pipeline and transport layers; no globals.
 #[derive(Clone)]
 pub struct Context {
     storage: Arc<dyn StorageBackend>,
-    pub embedder: Arc<dyn Embedder>,
+    embedder: Option<Arc<dyn Embedder>>,
     embedding_info: EmbeddingBackendInfo,
     attachments: Arc<dyn AttachmentStore>,
     embedding_job_notifier: Option<Arc<dyn EmbeddingJobNotifier>>,
     note_mutation_notifier: Option<Arc<dyn NoteMutationNotifier>>,
+    directory_mutation_notifier: Option<Arc<dyn DirectoryMutationNotifier>>,
 }
 
 impl Context {
@@ -30,12 +35,24 @@ impl Context {
         attachments: Arc<dyn AttachmentStore>,
     ) -> Self {
         Self {
+            embedder: Some(embedder),
+            embedding_info: EmbeddingBackendInfo::stub(),
+            ..Self::without_embedding(storage, attachments)
+        }
+    }
+
+    pub fn without_embedding(
+        storage: Arc<dyn StorageBackend>,
+        attachments: Arc<dyn AttachmentStore>,
+    ) -> Self {
+        Self {
             storage,
-            embedder,
-            embedding_info: EmbeddingBackendInfo::local_bge_m3(),
+            embedder: None,
+            embedding_info: EmbeddingBackendInfo::disabled(),
             attachments,
             embedding_job_notifier: None,
             note_mutation_notifier: None,
+            directory_mutation_notifier: None,
         }
     }
 
@@ -47,12 +64,10 @@ impl Context {
         attachments: Arc<dyn AttachmentStore>,
     ) -> Self {
         Self {
-            storage,
-            embedder,
+            embedder: Some(embedder),
             embedding_info,
-            attachments,
             embedding_job_notifier: Some(embedding_job_notifier),
-            note_mutation_notifier: None,
+            ..Self::without_embedding(storage, attachments)
         }
     }
 
@@ -64,12 +79,30 @@ impl Context {
         self
     }
 
+    pub fn with_directory_mutation_notifier(
+        mut self,
+        notifier: Arc<dyn DirectoryMutationNotifier>,
+    ) -> Self {
+        self.directory_mutation_notifier = Some(notifier);
+        self
+    }
+
+    pub fn notify_directory_mutated(&self) {
+        if let Some(notifier) = &self.directory_mutation_notifier {
+            notifier.directory_mutated();
+        }
+    }
+
     pub(crate) fn storage(&self) -> &dyn StorageBackend {
         self.storage.as_ref()
     }
 
     pub fn attachments(&self) -> &dyn AttachmentStore {
         self.attachments.as_ref()
+    }
+
+    pub fn embedder(&self) -> Option<&Arc<dyn Embedder>> {
+        self.embedder.as_ref()
     }
 
     pub fn embedding_info(&self) -> &EmbeddingBackendInfo {

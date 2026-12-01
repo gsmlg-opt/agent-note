@@ -4,10 +4,7 @@ use axum::Router;
 use note_attachments::{
     AttachmentStore, FilesystemAttachmentStore, S3AttachmentConfig, S3AttachmentStore,
 };
-use note_embedding::{
-    EmbeddingBackendInfo, OpenAiCompatibleConfig, OpenAiCompatibleEmbedder, ProcessWorkerConfig,
-    ProcessWorkerRuntime, StubEmbedder, WorkerConfig,
-};
+use note_embedding::{EmbeddingBackendInfo, OpenAiCompatibleConfig, OpenAiCompatibleEmbedder};
 use note_pipelines::{
     org::{OrgContext, SystemOrgClock, SystemOrgTokenSource},
     Context, EmbeddingJobNotifier, FingerprintReconciliation, ProcessEmbeddingJobStatus,
@@ -16,7 +13,7 @@ use note_server::config::{AttachmentConfig, DatabaseConfig, EmbeddingConfig, Run
 use note_server::{openapi as rest_openapi, AppState, DashboardCacheInvalidator};
 use note_storage::StorageBackend;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitStatus;
 #[cfg(debug_assertions)]
 use std::process::Stdio;
@@ -87,72 +84,37 @@ impl EmbeddingJobNotifier for NotifyEmbeddingJobs {
     }
 }
 
-#[async_trait::async_trait]
-trait ProcessRuntimeHandle: Send {
-    async fn shutdown(self: Box<Self>);
-}
-
-#[async_trait::async_trait]
-impl ProcessRuntimeHandle for ProcessWorkerRuntime {
-    async fn shutdown(self: Box<Self>) {
-        (*self).shutdown().await;
-    }
-}
-
 struct RunningEmbedding {
     embedder: Arc<dyn note_embedding::Embedder>,
     info: EmbeddingBackendInfo,
-    process_runtime: Option<Box<dyn ProcessRuntimeHandle>>,
     wake: Arc<Notify>,
 }
 
-async fn start_embedding_runtime(config: &EmbeddingConfig) -> anyhow::Result<RunningEmbedding> {
-    match config {
-        EmbeddingConfig::Local { model_path } => {
-            let worker_config =
-                with_resolved_model_path(ProcessWorkerConfig::from_env()?, model_path);
-            let info = local_embedding_info(&worker_config);
-            let process_runtime = ProcessWorkerRuntime::start(worker_config).await?;
-            Ok(RunningEmbedding {
-                embedder: process_runtime.embedder(),
-                info,
-                process_runtime: Some(Box::new(process_runtime)),
-                wake: Arc::new(Notify::new()),
-            })
-        }
-        EmbeddingConfig::OpenAi {
-            base_url,
-            model,
-            api_key_env,
-            timeout_secs,
-            max_retries,
-        } => {
-            let bearer_token =
-                resolve_bearer_token(api_key_env.as_deref(), |name| std::env::var(name).ok())?;
-            let info = EmbeddingBackendInfo::openai(model.clone());
-            let embedder = OpenAiCompatibleEmbedder::new(OpenAiCompatibleConfig {
-                base_url: base_url.clone(),
-                model: model.clone(),
-                bearer_token,
-                timeout: Duration::from_secs(*timeout_secs),
-                max_retries: *max_retries,
-            })?;
-            Ok(RunningEmbedding {
-                embedder: Arc::new(embedder),
-                info,
-                process_runtime: None,
-                wake: Arc::new(Notify::new()),
-            })
-        }
-    }
-}
-
-fn local_embedding_info(worker_config: &ProcessWorkerConfig) -> EmbeddingBackendInfo {
-    if worker_config.model_path.is_some() {
-        EmbeddingBackendInfo::local_bge_m3()
-    } else {
-        EmbeddingBackendInfo::local_stub()
-    }
+fn build_embedding_runtime(config: &EmbeddingConfig) -> anyhow::Result<Option<RunningEmbedding>> {
+    let EmbeddingConfig::OpenAi {
+        base_url,
+        model,
+        api_key_env,
+        timeout_secs,
+        max_retries,
+    } = config
+    else {
+        return Ok(None);
+    };
+    let bearer_token =
+        resolve_bearer_token(api_key_env.as_deref(), |name| std::env::var(name).ok())?;
+    let embedder = OpenAiCompatibleEmbedder::new(OpenAiCompatibleConfig {
+        base_url: base_url.clone(),
+        model: model.clone(),
+        bearer_token,
+        timeout: Duration::from_secs(*timeout_secs),
+        max_retries: *max_retries,
+    })?;
+    Ok(Some(RunningEmbedding {
+        embedder: Arc::new(embedder),
+        info: EmbeddingBackendInfo::openai(model.clone()),
+        wake: Arc::new(Notify::new()),
+    }))
 }
 
 fn resolve_bearer_token(
@@ -172,57 +134,24 @@ fn resolve_bearer_token(
     }
 }
 
-async fn shutdown_embedding(embedding: &mut RunningEmbedding) {
-    if let Some(process_runtime) = embedding.process_runtime.take() {
-        process_runtime.shutdown().await;
-    }
-}
-
 async fn reconcile_started_embedding(
     storage: &dyn StorageBackend,
-    embedding: &mut RunningEmbedding,
-) -> anyhow::Result<FingerprintReconciliation> {
-    let result = note_pipelines::reconcile_embedding_fingerprint(
+    fingerprint: &str,
+) -> anyhow::Result<()> {
+    let reconciliation = note_pipelines::reconcile_embedding_fingerprint(
         storage,
-        &embedding.info.fingerprint,
+        fingerprint,
         chrono::Utc::now().timestamp(),
     )
-    .await;
-    match result {
-        Ok(reconciliation) => {
-            match reconciliation {
-                FingerprintReconciliation::Initialized => {
-                    eprintln!("initialized embedding fingerprint")
-                }
-                FingerprintReconciliation::Unchanged => {
-                    eprintln!("embedding fingerprint unchanged")
-                }
-                FingerprintReconciliation::Regenerated { queued_jobs } => {
-                    eprintln!(
-                        "embedding fingerprint changed; queued {queued_jobs} regeneration jobs"
-                    )
-                }
-            }
-            Ok(reconciliation)
-        }
-        Err(error) => {
-            shutdown_embedding(embedding).await;
-            Err(error)
+    .await?;
+    match reconciliation {
+        FingerprintReconciliation::Initialized => eprintln!("initialized embedding fingerprint"),
+        FingerprintReconciliation::Unchanged => eprintln!("embedding fingerprint unchanged"),
+        FingerprintReconciliation::Regenerated { queued_jobs } => {
+            eprintln!("embedding fingerprint changed; queued {queued_jobs} regeneration jobs")
         }
     }
-}
-
-fn with_resolved_model_path(
-    mut worker_config: ProcessWorkerConfig,
-    model_path: &Option<PathBuf>,
-) -> ProcessWorkerConfig {
-    worker_config.model_path = model_path.clone();
-    worker_config
-}
-
-fn arg_value(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find_map(|window| (window[0] == name).then(|| window[1].clone()))
+    Ok(())
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -310,7 +239,7 @@ fn compose_transport_router(
 }
 
 #[cfg(debug_assertions)]
-fn frontend_dir() -> PathBuf {
+fn frontend_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../note-frontend")
 }
 
@@ -495,72 +424,80 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    if arg_value(&args, "--internal-role").as_deref() == Some("embedding-worker") {
-        let ipc_name = arg_value(&args, "--ipc-name")
-            .ok_or_else(|| anyhow::anyhow!("missing --ipc-name for embedding worker"))?;
-        return note_embedding::run_embedding_worker(WorkerConfig::new(ipc_name)?).await;
-    }
-
     if args.iter().any(|arg| arg == "--stdio") {
         anyhow::bail!("--stdio is no longer supported; use /mcp and /org/mcp over HTTP");
     }
 
     let config = note_server::config::load_runtime_config()?;
+    let export_mode = args.iter().any(|arg| arg == "--export");
+    let import_mode = args.iter().any(|arg| arg == "--import");
+    let embedding = if export_mode || import_mode {
+        None
+    } else {
+        build_embedding_runtime(&config.embedding)?
+    };
     ensure_database_directory(&config)?;
     let storage = build_storage(&config.database).await?;
 
     let attachments = build_attachment_store(&config.attachments).await?;
-    let export_mode = args.iter().any(|a| a == "--export");
-    let import_mode = args.iter().any(|a| a == "--import");
 
     if export_mode {
-        let ctx = Context::new(storage.clone(), Arc::new(StubEmbedder), attachments.clone());
+        let ctx = Context::without_embedding(storage, attachments);
         println!("{}", note_pipelines::export_json(&ctx).await?);
         return Ok(());
     }
 
     if import_mode {
-        let ctx = Context::new(storage.clone(), Arc::new(StubEmbedder), attachments.clone());
+        let ctx = Context::without_embedding(storage, attachments);
         let mut input = String::new();
         std::io::stdin().lock().read_to_string(&mut input)?;
         let stats = note_pipelines::import_json(&ctx, &input).await?;
         eprintln!(
-            "import: {} notes added, {} skipped, {} label keys added, {} embedding jobs queued",
+            "import: {} notes added, {} skipped, {} label keys added, {} embedding jobs queued, {} directories added, {} reused, {} placements added",
             stats.notes_added,
             stats.notes_skipped,
             stats.label_keys_added,
-            stats.embedding_jobs_queued
+            stats.embedding_jobs_queued,
+            stats.directories_added,
+            stats.directories_reused,
+            stats.placements_added,
         );
         return Ok(());
     }
 
     let org_runtime = production_org_runtime(storage.clone());
 
-    let mut embedding = start_embedding_runtime(&config.embedding).await?;
-    reconcile_started_embedding(storage.as_ref(), &mut embedding).await?;
-    let notifier = Arc::new(NotifyEmbeddingJobs {
-        notify: embedding.wake.clone(),
-    });
-    let ctx = Arc::new(
-        Context::with_embedding_job_notifier(
-            storage.clone(),
-            embedding.embedder.clone(),
-            embedding.info.clone(),
-            notifier,
-            attachments.clone(),
-        )
-        .with_note_mutation_notifier(Arc::new(DashboardCacheInvalidator)),
-    );
+    let (ctx, embedding_wake) = match embedding {
+        Some(embedding) => {
+            reconcile_started_embedding(storage.as_ref(), &embedding.info.fingerprint).await?;
+            let notifier = Arc::new(NotifyEmbeddingJobs {
+                notify: embedding.wake.clone(),
+            });
+            let ctx = Context::with_embedding_job_notifier(
+                storage,
+                embedding.embedder,
+                embedding.info,
+                notifier,
+                attachments,
+            );
+            (ctx, Some(embedding.wake))
+        }
+        None => (Context::without_embedding(storage, attachments), None),
+    };
+    let ctx = Arc::new(ctx.with_note_mutation_notifier(Arc::new(DashboardCacheInvalidator)));
+
     let (scheduler_shutdown_tx, scheduler_shutdown_rx) = watch::channel(false);
     let trash_retention = tokio::spawn(run_trash_retention(
         ctx.clone(),
         scheduler_shutdown_rx.clone(),
     ));
-    let scheduler = tokio::spawn(run_embedding_scheduler(
-        ctx.clone(),
-        embedding.wake.clone(),
-        scheduler_shutdown_rx.clone(),
-    ));
+    let scheduler = embedding_wake.map(|wake| {
+        tokio::spawn(run_embedding_scheduler(
+            ctx.clone(),
+            wake,
+            scheduler_shutdown_rx.clone(),
+        ))
+    });
 
     let sync_runtime = note_server::sync_client::SyncRuntime::open(
         &config.sync_connections,
@@ -702,10 +639,11 @@ async fn main() -> anyhow::Result<()> {
     };
     stop_dev_frontend(&mut dev_frontend).await;
     let _ = scheduler_shutdown_tx.send(true);
-    let _ = scheduler.await;
+    if let Some(scheduler) = scheduler {
+        let _ = scheduler.await;
+    }
     let _ = trash_retention.await;
     let _ = sync_worker.await;
-    shutdown_embedding(&mut embedding).await;
     run_result?;
     Ok(())
 }
@@ -719,11 +657,11 @@ mod tests {
         routing::get,
     };
     use http_body_util::BodyExt;
+    use note_embedding::StubEmbedder;
     use note_storage::{
         BackendInfo, StorageError, StorageErrorKind, StorageResult, StorageSession,
         StorageTransaction, TransactionMode,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
     use wiremock::matchers::{body_json, method, path};
@@ -770,9 +708,18 @@ mod tests {
             })
             .sum::<usize>();
 
-        assert_eq!(paths.len(), 61);
-        assert_eq!(operation_count, 73);
+        assert_eq!(paths.len(), 64);
+        assert_eq!(operation_count, 79);
         assert!(paths["/api/labels/actions/clear-unused"]["post"].is_object());
+        for (path, methods) in [
+            ("/api/directories", &["get", "post"][..]),
+            ("/api/directories/{id}", &["get", "patch", "delete"][..]),
+            ("/api/notes/move", &["post"][..]),
+        ] {
+            for method in methods {
+                assert!(paths[path][*method].is_object(), "missing {method} {path}");
+            }
+        }
         let connections = paths["/api/system/sync/connections"]
             .as_object()
             .expect("sync connection configuration path");
@@ -940,24 +887,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn local_embedding_metadata_distinguishes_stub_from_bge_m3() {
-        let mut worker_config = ProcessWorkerConfig::from_env().unwrap();
-        worker_config.model_path = None;
-        assert_eq!(
-            local_embedding_info(&worker_config),
-            EmbeddingBackendInfo::local_stub()
-        );
-
-        worker_config.model_path = Some(PathBuf::from("/models/bge-m3.onnx"));
-        assert_eq!(
-            local_embedding_info(&worker_config),
-            EmbeddingBackendInfo::local_bge_m3()
-        );
-    }
-
     #[tokio::test]
-    async fn remote_runtime_embeds_without_a_local_process() {
+    async fn embedding_runtime_uses_the_configured_external_api() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/embeddings"))
@@ -976,17 +907,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let running = start_embedding_runtime(&EmbeddingConfig::OpenAi {
+        let running = build_embedding_runtime(&EmbeddingConfig::OpenAi {
             base_url: server.uri(),
             model: "bge-m3".into(),
             api_key_env: None,
             timeout_secs: 1,
             max_retries: 0,
         })
-        .await
+        .unwrap()
         .unwrap();
-
-        assert!(running.process_runtime.is_none());
         assert_eq!(
             running.info,
             note_embedding::EmbeddingBackendInfo::openai("bge-m3")
@@ -995,10 +924,6 @@ mod tests {
             running.embedder.embed("remote request").await.unwrap(),
             vec![0.25_f32; note_embedding::DEFAULT_EMBEDDING_DIMENSION]
         );
-    }
-
-    struct FakeRuntimeHandle {
-        shutdown: Arc<AtomicBool>,
     }
 
     struct FailingReconciliationBackend;
@@ -1030,35 +955,15 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
-    impl ProcessRuntimeHandle for FakeRuntimeHandle {
-        async fn shutdown(self: Box<Self>) {
-            self.shutdown.store(true, Ordering::SeqCst);
-        }
-    }
-
     #[tokio::test]
-    async fn reconciliation_failure_shuts_down_a_started_local_runtime() {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let storage: Arc<dyn StorageBackend> = Arc::new(FailingReconciliationBackend);
-        let mut embedding = RunningEmbedding {
-            embedder: Arc::new(StubEmbedder),
-            info: note_embedding::EmbeddingBackendInfo::local_bge_m3(),
-            process_runtime: Some(Box::new(FakeRuntimeHandle {
-                shutdown: shutdown.clone(),
-            })),
-            wake: Arc::new(Notify::new()),
-        };
-
-        let error = reconcile_started_embedding(storage.as_ref(), &mut embedding)
+    async fn embedding_reconciliation_failure_is_propagated() {
+        let storage = FailingReconciliationBackend;
+        let error = reconcile_started_embedding(&storage, "bge-m3:1024")
             .await
             .unwrap_err();
-
         assert!(error
             .to_string()
             .contains("controlled reconciliation failure"));
-        assert!(embedding.process_runtime.is_none());
-        assert!(shutdown.load(Ordering::SeqCst));
     }
 
     async fn reject_postgres_startup(listener: tokio::net::TcpListener) -> std::io::Result<()> {
@@ -1126,7 +1031,7 @@ mod tests {
             database: DatabaseConfig::Embed {
                 path: db_path.clone(),
             },
-            embedding: EmbeddingConfig::Local { model_path: None },
+            embedding: EmbeddingConfig::Unconfigured,
             attachments: AttachmentConfig::Filesystem {
                 path: attachments_dir.clone(),
             },
@@ -1183,7 +1088,7 @@ mod tests {
             database: DatabaseConfig::Embed {
                 path: configured_path.clone(),
             },
-            embedding: EmbeddingConfig::Local { model_path: None },
+            embedding: EmbeddingConfig::Unconfigured,
             attachments: AttachmentConfig::Filesystem {
                 path: temp.path().join("attachments"),
             },
@@ -1231,22 +1136,6 @@ mod tests {
         assert!(!rendered.contains(&url), "{rendered}");
         assert!(!rendered.contains(USERNAME), "{rendered}");
         assert!(!rendered.contains(PASSWORD), "{rendered}");
-    }
-
-    #[test]
-    fn resolved_local_model_path_overwrites_process_worker_environment_value() {
-        let mut worker_config = ProcessWorkerConfig::from_env().unwrap();
-        worker_config.model_path = Some("ambient-model.onnx".into());
-        let resolved = Some(PathBuf::from("/config/models/bge-m3.onnx"));
-
-        let worker_config = with_resolved_model_path(worker_config, &resolved);
-
-        assert_eq!(worker_config.model_path, resolved);
-
-        let mut worker_config = ProcessWorkerConfig::from_env().unwrap();
-        worker_config.model_path = Some("ambient-model.onnx".into());
-        let worker_config = with_resolved_model_path(worker_config, &None);
-        assert_eq!(worker_config.model_path, None);
     }
 
     #[test]

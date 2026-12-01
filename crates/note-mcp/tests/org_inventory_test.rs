@@ -65,16 +65,23 @@ fn org_inventory_is_the_ordered_40_tool_contract() {
 }
 
 #[test]
-fn note_inventory_is_the_ordered_12_tool_contract() {
+fn note_inventory_is_the_ordered_19_tool_contract() {
     assert_eq!(
         NOTE_TOOL_NAMES,
         [
             "bulk_update_note_labels",
+            "count_notes",
+            "create_directory",
+            "delete_directory",
             "delete_note",
             "delete_note_attachment",
+            "get_directory",
             "get_note",
             "get_note_attachment_content",
+            "list_directories",
             "list_notes",
+            "move_notes",
+            "patch_directory",
             "patch_note",
             "put_note_attachment",
             "read_note_lines",
@@ -106,14 +113,14 @@ async fn registered_tools() -> (Vec<Tool>, tempfile::TempDir) {
 }
 
 #[tokio::test]
-async fn aggregate_inventory_is_52_and_preserves_the_12_note_tools() {
+async fn aggregate_inventory_is_59_and_preserves_the_19_note_tools() {
     let (tools, _dir) = registered_tools().await;
     let names = tools
         .iter()
         .map(|tool| tool.name.as_ref())
         .collect::<HashSet<_>>();
-    assert_eq!(tools.len(), 52);
-    assert_eq!(names.len(), 52);
+    assert_eq!(tools.len(), 59);
+    assert_eq!(names.len(), 59);
     assert_eq!(
         names.iter().filter(|name| name.starts_with("org_")).count(),
         40

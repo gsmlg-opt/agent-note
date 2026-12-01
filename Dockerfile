@@ -27,28 +27,9 @@ RUN mkdir -p /usr/local/cargo \
     && printf '[source.crates-io]\nreplace-with = "rsproxy"\n\n[source.rsproxy]\nregistry = "sparse+https://rsproxy.cn/index/"\n\n[net]\nretry = 5\n' > /usr/local/cargo/config.toml
 WORKDIR /build
 COPY . .
-# ort uses load-dynamic, so no ONNX Runtime lib is needed at build time.
 ARG CARGO_BUILD_JOBS=4
 RUN cargo build --release -p note-server --bins
 # -> /build/target/release/note-server
-
-# ---- Stage 2b: fetch the ONNX Runtime shared library (CPU) ----
-# ort 2.0.0-rc.15 uses api-24 for ONNX Runtime 1.24.x, loaded at runtime via ORT_DYLIB_PATH
-# (load-dynamic). Baked in so the real OrtEmbedder works as soon as NOTE_MODEL_PATH is set.
-FROM debian:bookworm-slim AS onnxruntime
-ARG ORT_VERSION=1.24.2
-RUN sed -i \
-        -e 's|http://deb.debian.org/debian-security|http://mirrors.tuna.tsinghua.edu.cn/debian-security|g' \
-        -e 's|http://deb.debian.org/debian|http://mirrors.tuna.tsinghua.edu.cn/debian|g' \
-        /etc/apt/sources.list.d/debian.sources \
-    && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=60 update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
-    && curl --retry 5 --retry-delay 3 --connect-timeout 30 -fsSL -o /tmp/ort.tgz \
-        "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
-    && mkdir -p /opt/ort \
-    && tar -xzf /tmp/ort.tgz -C /opt/ort --strip-components=1 \
-    && rm /tmp/ort.tgz
-# -> /opt/ort/lib/libonnxruntime.so.1.24.2
 
 # ---- Stage 3: slim runtime ----
 FROM debian:bookworm-slim AS runtime
@@ -64,16 +45,13 @@ RUN sed -i \
 WORKDIR /app
 COPY --from=backend /build/target/release/note-server /usr/local/bin/note-server
 COPY --from=frontend /build/crates/note-frontend/dist /app/static
-COPY --from=onnxruntime /opt/ort/lib/libonnxruntime.so.1.24.2 /usr/local/lib/libonnxruntime.so
 # 0.0.0.0 makes the container reachable via `docker run -p`; the embedded Rust Turso Database and
 # attachments live on a volume so notes survive restarts. Exact dense retrieval needs no index
-# maintenance. ORT_DYLIB_PATH points ort at the bundled ONNX Runtime; set NOTE_MODEL_PATH (for
-# example, a mounted model_quantized.onnx) to switch from the stub to real BGE-M3.
+# maintenance. Set NOTE_EMBEDDING_BASE_URL to enable semantic search through an external API.
 ENV NOTE_BIND_ADDR=0.0.0.0:6222 \
     NOTE_STATIC_DIR=/app/static \
     NOTE_DB_PATH=/app/data/notes.db \
-    NOTE_ATTACHMENTS_DIR=/app/data/attachments \
-    ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
+    NOTE_ATTACHMENTS_DIR=/app/data/attachments
 RUN mkdir -p /app/data
 EXPOSE 6222
 VOLUME ["/app/data"]

@@ -1,17 +1,14 @@
 # Design Doc: Hybrid-Search Notes App
 
-Handoff spec for implementation. Stack: Rust (Axum, ort/ONNX Runtime, Turso Database, PostgreSQL
+Handoff spec for implementation. Stack: Rust (Axum, Turso Database, PostgreSQL
 with pgvector), Yew/Wasm frontend, MCP server. This doc specifies contracts and decisions;
 implementation details are left to the builder.
 
 ## 1. Design Philosophy
 
 - **Pure core, effectful shell.** Validation, fusion scoring, and DTO assembly are pure transforms. All I/O (DB, inference) is pushed to explicit boundaries and threaded through one immutable context. Do not scatter DB calls or inference calls inside business logic — pipelines take pure data in, effects happen only at named boundary steps.
-- **Offline by default.** The default local embedding engine starts a supervised worker subprocess
-  and sends requests over local IPC. That worker runs BGE-M3 via ONNX Runtime when
-  `embedding.model_path` (or its `NOTE_MODEL_PATH` fallback) is configured, or the deterministic
-  stub otherwise. The same file can select a self-hosted OpenAI-compatible BGE-M3 service when
-  remote inference is desired.
+- **Optional inference.** An OpenAI-compatible API supplies document and query vectors for
+  semantic retrieval. The HTTP server uses title search when no embedding API is configured.
 - **One core, shared interfaces.** REST and MCP-over-HTTP call the same pipeline
   functions. Storage-only Org commands call the same Org import/export pipelines before attachment
   or embedding startup. No interface duplicates business logic.
@@ -30,8 +27,8 @@ implementation details are left to the builder.
            ┌──────────────┴──────────────┐
            ▼                             ▼
   Embedding adapter                    Storage adapter
-  local BGE-M3 ORT or                  Rust Turso Database or
-  OpenAI-compatible HTTP               PostgreSQL external adapter
+  OpenAI-compatible HTTP               Rust Turso Database or
+                                       PostgreSQL external adapter
                           │
                   Attachment adapter
                   filesystem or S3-compatible object storage
@@ -41,10 +38,14 @@ The Org offline CLI is a third, storage-only branch into the shared pipelines; i
 bypasses the embedding and attachment adapters shown below the pipeline boundary.
 
 The composition root resolves configuration once and passes explicit shared contexts to HTTP
-transports. Legacy note import/export and Org offline modes also load configuration and storage,
-but dispatch before attachment construction or embedding-secret/worker startup.
+transports. Offline note import and export load configuration, storage and attachments without
+initializing the embedding adapter. Org offline commands use configuration and storage only.
 
 ## 3. Storage Contract
+
+Ordinary Markdown notes support an instance-local directory tree and independently revisioned
+placements. The design covers both storage engines, query scope, transport contracts, and
+backup version 3. [Virtual directories design](virtual-directories-design.md)
 
 Labels are normalized (join table), not JSON-serialized. Filtering and retrieval are exposed
 through backend-neutral repository contracts rather than physical database details.
@@ -135,9 +136,6 @@ the implicit file is missing. The generated development shape is:
 engine = "embed"
 path = "notes.db"
 
-[embedding]
-engine = "local"
-
 [attachments]
 engine = "filesystem"
 path = "attachments"
@@ -150,12 +148,11 @@ order:
 - `[database]`: `engine` (`NOTE_DB_ENGINE`, default `embed`). Embedded Turso uses `path`
   (`NOTE_DB_PATH`, default `notes.db`). PostgreSQL uses `url` (`DATABASE_URL`) and
   `max_connections` (`NOTE_DB_MAX_CONNECTIONS`, default `10`).
-- `[embedding]`: `engine` (`NOTE_EMBEDDING_ENGINE`, default `local`). Local inference accepts
-  optional `model_path` (`NOTE_MODEL_PATH`). OpenAI-compatible inference accepts `base_url`,
-  `model` (default `bge-m3`), optional `api_key_env`, `timeout_secs` (default `30`), and
-  `max_retries` (default `3`), with `NOTE_EMBEDDING_BASE_URL`, `NOTE_EMBEDDING_MODEL`,
-  `NOTE_EMBEDDING_API_KEY_ENV`, `NOTE_EMBEDDING_TIMEOUT_SECS`, and
-  `NOTE_EMBEDDING_MAX_RETRIES` fallbacks.
+- The optional `[embedding]` section configures an OpenAI-compatible embedding server.
+  Set `base_url` to enable semantic retrieval. The adapter also accepts `model` (default `bge-m3`), optional `api_key_env`,
+  `timeout_secs` (default `30`), and `max_retries` (default `3`), with
+  `NOTE_EMBEDDING_BASE_URL`, `NOTE_EMBEDDING_MODEL`, `NOTE_EMBEDDING_API_KEY_ENV`,
+  `NOTE_EMBEDDING_TIMEOUT_SECS`, and `NOTE_EMBEDDING_MAX_RETRIES` fallbacks.
 - `[attachments]`: `engine` (`NOTE_ATTACHMENTS_ENGINE`, default `filesystem`). Filesystem uses
   `path` (`NOTE_ATTACHMENTS_DIR`, default `attachments`). S3 uses `bucket`, `prefix`,
   optional `region`, optional `endpoint`, and `force_path_style`, with `NOTE_S3_BUCKET`,
@@ -258,14 +255,10 @@ There is no guaranteed in-place migration from databases created by the retired 
 implementation. Delete and recreate only disposable test/development databases. Export or back up
 non-disposable data before upgrading so recovery or deliberate import remains possible.
 
-## 4. Embedding Pipeline (BGE-M3)
+## 4. Embedding Pipeline
 
-- **Local quantization**: int8. Do not drop to 4-bit — CPU ONNX Runtime kernels for INT4 are not reliably faster than int8 on CPU EP, and quantization noise directly perturbs retrieval ordering (unlike LLM generation, where it's more forgiving). If corpus size later justifies revisiting this, it requires re-embedding the full corpus — quantization levels are not mixable in the same vector space.
-- **Output used**: the 1024-dimensional dense head. The worker persists one dense vector for each body chunk; no lexical or multi-vector embedding output is stored.
-- **Local model selection**: an optional `embedding.model_path` selects BGE-M3 ONNX; otherwise the
-  deterministic 1,024-component stub keeps development and tests self-contained.
-- **Remote selection**: `embedding.engine = "openai"` selects a self-hosted OpenAI-compatible
-  `/v1/embeddings` endpoint. A runnable configuration is:
+The scheduler calls the OpenAI-compatible `/v1/embeddings` endpoint asynchronously and
+persists one dense vector for each body chunk. A runnable configuration follows.
 
   ```toml
   [embedding]
@@ -283,25 +276,16 @@ non-disposable data before upgrading so recovery or deliberate import remains po
   document chunks with `title: none | text: ` and search queries with
   `task: search result | query: `. The endpoint must not add prompts again. No multimodal
   payloads are sent. Model output dimensions are validated before persistence.
-- **Fingerprint lifecycle**: local mode without `model_path` identifies the deterministic stub as
-  `stub:1024`. Local BGE-M3 with `model_path` and remote model `bge-m3` both identify their real
-  vector space as `bge-m3:1024`. A missing stored fingerprint, including in a legacy database,
-  adopts a 1,024-dimensional profile without deleting vectors or jobs; selecting the
-  768-dimensional profile rebuilds the legacy vectors. An equal stored
-  fingerprint preserves them unchanged. A present but different fingerprint—including a switch
-  from the stub to BGE-M3—causes one storage transaction to remove old vectors and jobs, queue one
-  pending job for every active chunk, and record the new fingerprint before the scheduler starts.
-- **Endpoint-free paths**: a blank retrieval query returns no results before embedding or storage
-  access. Normal note saves reject blank content; blank imported note content creates no chunks or
-  embedding jobs. Import and export use the deterministic stub and never contact the configured
-  embedding service; import queues missing chunks for later processing.
-- **Threading**: local ONNX inference runs via `spawn_blocking`, never inline on the async reactor;
-  remote inference uses asynchronous HTTP.
-- **Backpressure**: the local worker wraps its embedder in `BoundedEmbedder` with concurrency `1`,
-  so inference calls are serialized behind a semaphore. The local IPC worker queue is also bounded
-  (default capacity `8`). `NOTE_EMBEDDING_THREADS` controls ONNX intra-op CPU threads separately;
-  it does not change request concurrency. The scheduler processes one durable job at a time for
-  either backend.
+- **Fingerprint lifecycle.** External `bge-m3` keeps the `bge-m3:1024` fingerprint.
+  A missing fingerprint adopts legacy vectors for a 1,024-dimensional profile and rebuilds them
+  for a 768-dimensional profile. An equal fingerprint preserves vectors and jobs. A different
+  fingerprint resets both and queues one job per active chunk in one transaction before the
+  scheduler starts.
+- **Endpoint-free paths.** A blank search returns an empty result. Blank imported note content
+  creates no chunks or jobs. Import queues missing chunks for later processing by the HTTP server.
+- **Scheduling.** The embedding scheduler processes one durable job at a time when an API is
+  configured. Without an API, title search continues and the database keeps existing vectors,
+  fingerprints, and queued jobs.
 
 ## 5. Retrieval Design
 
@@ -445,12 +429,11 @@ Use yew-duskmoon-ui primitives (`Card`, `Input`, `TextArea`, `Tag`) rather than 
 
 ## 8. MCP Integration
 
-MCP 2026-07-28 is stateless Streamable HTTP only. `/mcp` exposes exactly these twelve
-Markdown-note tools: `bulk_update_note_labels`, `save_note`, `get_note`, `read_note_lines`,
-`patch_note`, `replace_note`, `delete_note`, `list_notes`, `semantic_search`,
-`put_note_attachment`, `get_note_attachment_content`, and `delete_note_attachment`. `/org/mcp`
-exposes a separate forty-tool Org inventory, so neither endpoint exposes the other's tools. Explicit
-label-key catalog management remains REST/UI-only.
+MCP 2026-07-28 is stateless Streamable HTTP only. The Markdown-note tools provide content,
+attachment, label, search, and directory operations. The six directory tools list and read
+directories, create, change and delete directories, and move notes. `count_notes` shares the
+directory and label scope accepted by `list_notes` and `semantic_search`.
+[Complete Markdown-note tool inventory](../README.md#mcp)
 
 `/org/mcp` exposes the exact 40 Org tools:
 

@@ -196,6 +196,9 @@ pub async fn embedding_dashboard_status(
 pub async fn process_next_embedding_job(
     ctx: &Context,
 ) -> anyhow::Result<Option<ProcessedEmbeddingJob>> {
+    let Some(embedder) = ctx.embedder() else {
+        return Ok(None);
+    };
     let now = chrono::Utc::now().timestamp();
     let transaction = ctx.storage().begin(TransactionMode::Immediate).await?;
     let transaction_result = async {
@@ -209,7 +212,7 @@ pub async fn process_next_embedding_job(
         return Ok(None);
     };
 
-    match ctx.embedder.embed(&job.content).await {
+    match embedder.embed(&job.content).await {
         Ok(dense) => complete_embedding_job(ctx, job, dense).await.map(Some),
         Err(error) => fail_embedding_job(ctx, job, &error.to_string())
             .await

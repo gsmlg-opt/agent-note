@@ -63,6 +63,10 @@ impl DerefMut for PgConnectionGuard<'_> {
 }
 
 impl PgSession {
+    pub(crate) fn is_immediate_transaction(&self) -> bool {
+        self.immediate_guard.is_some()
+    }
+
     pub(crate) async fn connect(pool: &PgPool) -> StorageResult<Self> {
         let connection = pool
             .acquire()

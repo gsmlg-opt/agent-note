@@ -1,3 +1,5 @@
+use crate::directory_backup::{export_directories, export_placements, DirectoryImport};
+pub use crate::directory_backup::{ExportDirectory, ExportPlacement};
 use crate::{enqueue_missing_chunk_embeddings, parse_label_value_type, Context};
 use note_core::{
     decode_attachment_content, encode_attachment_content, validate_attachments, NoteAttachment,
@@ -15,6 +17,10 @@ pub struct ExportData {
     pub version: u32,
     pub label_keys: Vec<ExportLabelKey>,
     pub notes: Vec<ExportNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directories: Option<Vec<ExportDirectory>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_placements: Option<Vec<ExportPlacement>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +97,9 @@ pub struct ImportStats {
     pub notes_skipped: usize,
     pub label_keys_added: usize,
     pub embedding_jobs_queued: usize,
+    pub directories_added: usize,
+    pub directories_reused: usize,
+    pub placements_added: usize,
 }
 
 struct PublishedImportNote {
@@ -99,19 +108,27 @@ struct PublishedImportNote {
 }
 
 pub async fn export_data(ctx: &Context) -> anyhow::Result<ExportData> {
-    let session = ctx.storage().session().await?;
-    let label_keys = session
-        .list_label_keys()
-        .await?
-        .into_iter()
-        .map(|label_key| ExportLabelKey {
-            key: label_key.key,
-            description: label_key.description,
-            value_type: label_key.value_type.as_str().to_string(),
-        })
-        .collect();
-    let mut notes = session.list_all_notes().await?;
-    drop(session);
+    let transaction = ctx.storage().begin(TransactionMode::Snapshot).await?;
+    let result = async {
+        let label_keys = transaction
+            .list_label_keys()
+            .await?
+            .into_iter()
+            .map(|label_key| ExportLabelKey {
+                key: label_key.key,
+                description: label_key.description,
+                value_type: label_key.value_type.as_str().to_string(),
+            })
+            .collect();
+        let notes = transaction.list_all_notes().await?;
+        let note_ids = notes.iter().map(|note| note.id.clone()).collect::<Vec<_>>();
+        let directories = export_directories(transaction.as_ref()).await?;
+        let placements = export_placements(transaction.as_ref(), &note_ids).await?;
+        Ok((label_keys, notes, directories, placements))
+    }
+    .await;
+    let (label_keys, mut notes, directories, note_placements) =
+        crate::finish_transaction(transaction, result).await?;
     for note in &mut notes {
         crate::hydrate_note_attachments(ctx, note).await?;
     }
@@ -138,31 +155,37 @@ pub async fn export_data(ctx: &Context) -> anyhow::Result<ExportData> {
         .collect();
 
     Ok(ExportData {
-        version: 2,
+        version: 3,
         label_keys,
         notes,
+        directories: Some(directories),
+        note_placements: Some(note_placements),
     })
 }
 
 pub async fn import_data(ctx: &Context, data: ExportData) -> anyhow::Result<ImportStats> {
-    if !matches!(data.version, 1 | 2) {
-        anyhow::bail!("unsupported export version: {}", data.version);
-    }
     let ExportData {
-        version: _,
+        version,
         label_keys,
         notes,
+        directories,
+        note_placements,
     } = data;
+    let directory_import = match version {
+        1 | 2 => DirectoryImport::default(),
+        3 => DirectoryImport::validate(
+            directories.ok_or_else(|| anyhow::anyhow!("version 3 backup requires directories"))?,
+            note_placements
+                .ok_or_else(|| anyhow::anyhow!("version 3 backup requires note_placements"))?,
+            &notes,
+        )?,
+        _ => anyhow::bail!("unsupported export version: {version}"),
+    };
     let session = ctx.storage().session().await?;
-    let mut known_keys: HashSet<String> = session
-        .list_label_keys()
-        .await?
-        .into_iter()
-        .map(|label_key| label_key.key)
-        .collect();
     let mut stats = ImportStats::default();
     let mut seen_note_ids = HashSet::new();
     let mut candidate_notes = Vec::new();
+    let mut existing_v3_notes = Vec::new();
 
     for note in notes {
         if !seen_note_ids.insert(note.id.clone()) {
@@ -171,6 +194,9 @@ pub async fn import_data(ctx: &Context, data: ExportData) -> anyhow::Result<Impo
         }
         match session.note_exists(&note.id).await {
             Ok(true) => {
+                if version == 3 {
+                    existing_v3_notes.push(note.id);
+                }
                 stats.notes_skipped += 1;
                 continue;
             }
@@ -225,6 +251,24 @@ pub async fn import_data(ctx: &Context, data: ExportData) -> anyhow::Result<Impo
     };
     let mut inserted = Vec::with_capacity(published_notes.len());
     let transaction_result = async {
+        for id in &existing_v3_notes {
+            // A preflight skip had no attachment objects prepared. A purge during preflight
+            // must fail the import atomically so a fresh attempt can restore the entire note.
+            anyhow::ensure!(
+                transaction.note_exists(id).await?,
+                "note {id} was removed while preparing the backup import; retry the import"
+            );
+        }
+        (stats.directories_added, stats.directories_reused) =
+            directory_import.persist(transaction.as_ref()).await?;
+        // Re-read the label catalog after acquiring the writer lock; a concurrent import or
+        // save may have created a key while attachment objects were being uploaded.
+        let mut known_keys: HashSet<_> = transaction
+            .list_label_keys()
+            .await?
+            .into_iter()
+            .map(|label_key| label_key.key)
+            .collect();
         for label_key in label_keys {
             if known_keys.insert(label_key.key.clone()) {
                 let value_type = parse_label_value_type(&label_key.value_type)?;
@@ -265,6 +309,12 @@ pub async fn import_data(ctx: &Context, data: ExportData) -> anyhow::Result<Impo
             for (key, value) in &note.labels {
                 transaction.attach_label(&note.id, key, value).await?;
             }
+            if let Some(location) = directory_import.placements.get(&note.id) {
+                if !transaction.set_note_location(&note.id, location, 0).await? {
+                    return Err(crate::unexpected_cas());
+                }
+                stats.placements_added += 1;
+            }
             crate::sync::capture_imported_note(ctx, transaction.as_ref(), &note.id).await?;
             stats.notes_added += 1;
             inserted.push(true);
@@ -300,7 +350,12 @@ pub async fn import_data(ctx: &Context, data: ExportData) -> anyhow::Result<Impo
         }
     }
 
-    stats.embedding_jobs_queued = enqueue_missing_chunk_embeddings(ctx).await?;
+    if stats.directories_added > 0 || stats.placements_added > 0 {
+        ctx.notify_directory_mutated();
+    }
+    if stats.notes_added > 0 || version < 3 {
+        stats.embedding_jobs_queued = enqueue_missing_chunk_embeddings(ctx).await?;
+    }
     Ok(stats)
 }
 

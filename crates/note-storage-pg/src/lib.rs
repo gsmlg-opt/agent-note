@@ -1,5 +1,6 @@
 mod attachment_operations;
 mod connection;
+mod directories;
 mod embedding_jobs;
 mod labels;
 mod notes;

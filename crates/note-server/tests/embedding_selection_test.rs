@@ -1,5 +1,5 @@
 use note_server::org_offline::{ManifestDocument, ManifestWorkspace, WorkspaceManifest};
-use note_storage::StorageBackend;
+use note_storage::{StorageBackend, TransactionMode};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -61,16 +61,18 @@ async fn finish_reader(mut reader: JoinHandle<std::io::Result<Vec<u8>>>) -> Vec<
 }
 
 async fn run_offline_mode(dir: &Path, config_path: &Path, mode: &str, input: &[u8]) -> Output {
-    run_offline_args(dir, config_path, &[mode], input).await
+    run_server_args(dir, config_path, &[mode], input).await
 }
 
-async fn run_offline_args(dir: &Path, config_path: &Path, args: &[&str], input: &[u8]) -> Output {
+async fn run_server_args(dir: &Path, config_path: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_note-server"));
     command
         .args(args)
         .current_dir(dir)
         .env("NOTE_CONFIG_PATH", config_path)
         .env_remove("UNSET_FOR_TEST")
+        .env_remove("NOTE_EMBEDDING_ENGINE")
+        .env_remove("NOTE_EMBEDDING_BASE_URL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -153,6 +155,114 @@ fn write_org_snapshot(dir: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn http_without_embedding_supports_notes_and_title_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("notes.db");
+    let storage = note_storage_turso::TursoStorage::open(&database)
+        .await
+        .unwrap();
+    storage
+        .session()
+        .await
+        .unwrap()
+        .set_embedding_fingerprint("bge-m3:1024")
+        .await
+        .unwrap();
+    drop(storage);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, format!("[server]\nbind_addr = \"{address}\"\n")).unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_note-server"))
+        .current_dir(dir.path())
+        .env("NOTE_CONFIG_PATH", &config)
+        .env("NOTE_DB_ENGINE", "embed")
+        .env("NOTE_DB_PATH", &database)
+        .env("NOTE_ATTACHMENTS_ENGINE", "filesystem")
+        .env("NOTE_ATTACHMENTS_DIR", dir.path().join("attachments"))
+        .env("NOTE_STATIC_DIR", dir.path())
+        .env_remove("NOTE_EMBEDDING_ENGINE")
+        .env_remove("NOTE_EMBEDDING_BASE_URL")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(REAP_TIMEOUT)
+        .build()
+        .unwrap();
+    let base = format!("http://{address}");
+    let info: serde_json::Value = tokio::time::timeout(PROCESS_TIMEOUT, async {
+        loop {
+            if let Ok(response) = client.get(format!("{base}/api/system/info")).send().await {
+                break response.error_for_status().unwrap().json().await.unwrap();
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "HTTP server exited before becoming ready"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("HTTP server should start without an embedding endpoint");
+    assert_eq!(info["embedding_engine"], "disabled");
+
+    let saved: serde_json::Value = client
+        .post(format!("{base}/api/notes"))
+        .json(&serde_json::json!({"title": "Quartz sample", "content": "amphibole"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (query, matches) in [("Quartz", true), ("amphibole", false)] {
+        let results: Vec<serde_json::Value> = client
+            .post(format!("{base}/api/notes/search"))
+            .json(&serde_json::json!({"query": query, "limit": 1}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if matches {
+            assert_eq!(results[0]["id"], saved["id"]);
+        } else {
+            assert!(results.is_empty());
+        }
+    }
+    child.kill().await.unwrap();
+    let storage = note_storage_turso::TursoStorage::open(&database)
+        .await
+        .unwrap();
+    let transaction = storage.begin(TransactionMode::Immediate).await.unwrap();
+    assert_eq!(
+        transaction
+            .get_embedding_fingerprint()
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("bge-m3:1024")
+    );
+    let pending = transaction
+        .claim_pending_embedding_jobs(10, chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].note_id, saved["id"].as_str().unwrap());
+    transaction.rollback().await.unwrap();
+}
+
+#[tokio::test]
 async fn import_does_not_resolve_embedding_secret_or_contact_remote_endpoint() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -200,7 +310,7 @@ async fn export_does_not_resolve_embedding_secret_or_contact_remote_endpoint() {
         String::from_utf8_lossy(&output.stderr)
     );
     let export: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(export["version"], 2);
+    assert_eq!(export["version"], 3);
     assert_eq!(export["label_keys"], serde_json::json!([]));
     assert_eq!(export["notes"], serde_json::json!([]));
     assert!(server.received_requests().await.unwrap().is_empty());
@@ -217,7 +327,7 @@ async fn all_four_org_offline_modes_are_storage_only() {
     let config_path = write_remote_config(&dir_path, &server);
     let snapshot = write_org_snapshot(&dir_path);
 
-    let import_workspace = run_offline_args(
+    let import_workspace = run_server_args(
         &dir_path,
         &config_path,
         &[
@@ -242,7 +352,7 @@ async fn all_four_org_offline_modes_are_storage_only() {
     );
 
     let exported = dir_path.join("exported");
-    let export_workspace = run_offline_args(
+    let export_workspace = run_server_args(
         &dir_path,
         &config_path,
         &[
@@ -259,7 +369,7 @@ async fn all_four_org_offline_modes_are_storage_only() {
     assert!(export_workspace.status.success());
 
     let exported_document = dir_path.join("exported-document.org");
-    let export_document = run_offline_args(
+    let export_document = run_server_args(
         &dir_path,
         &config_path,
         &[
@@ -277,7 +387,7 @@ async fn all_four_org_offline_modes_are_storage_only() {
 
     let second = dir_path.join("second.org");
     std::fs::write(&second, b"#+TITLE: Second\nOpaque.\n").unwrap();
-    let import_document = run_offline_args(
+    let import_document = run_server_args(
         &dir_path,
         &config_path,
         &[

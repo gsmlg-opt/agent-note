@@ -938,7 +938,7 @@ async fn round_candidates_capture_all_pages_and_pending_under_one_snapshot_witho
             inner: backend,
             snapshots: snapshots.clone(),
         }),
-        ctx.embedder.clone(),
+        ctx.embedder().unwrap().clone(),
         Arc::new(::note_attachments::FilesystemAttachmentStore::new(
             dir.path().join("attachments"),
         )),
@@ -1021,6 +1021,28 @@ async fn contracts(ctx: &Context, backend: &Arc<dyn StorageBackend>) {
     acknowledge_sync_event(ctx, &first.acknowledgement())
         .await
         .unwrap();
+    let folder = create_directory(
+        ctx,
+        CreateDirectoryInput {
+            parent_id: None,
+            name: "Instance-only files".into(),
+            description: None,
+        },
+    )
+    .await
+    .unwrap();
+    let local_location = move_notes(
+        ctx,
+        &folder.id,
+        vec![MoveNoteEntry {
+            note_id: note.id.clone(),
+            expected_placement_revision: 0,
+        }],
+    )
+    .await
+    .unwrap()
+    .remove(0)
+    .location;
     let second = next_sync_event(ctx).await.unwrap().unwrap();
     assert_ne!(second.event_id, first.event_id);
     assert_eq!(second.snapshot.as_ref().unwrap().content, "local two");
@@ -1040,6 +1062,15 @@ async fn contracts(ctx: &Context, backend: &Arc<dyn StorageBackend>) {
     let merged = get_note(ctx, &note.id).await.unwrap().unwrap();
     assert_eq!(merged.id, note.id);
     assert_eq!(merged.content, "remote winner");
+    assert_eq!(
+        get_located_note(ctx, &note.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .location,
+        local_location
+    );
     assert!(merged.revision > local.revision);
     assert!(
         next_sync_event(ctx).await.unwrap().is_none(),
@@ -1251,11 +1282,41 @@ async fn contracts(ctx: &Context, backend: &Arc<dyn StorageBackend>) {
     assert_eq!(response.kind, SyncEventKind::Purge);
     assert_eq!(response.version, purge.version);
     // Validate the generated tombstone response through a second real storage backend.
-    let (receiver, _storage, _dir) = support::test_context().await;
+    let (receiver, receiver_storage, _dir) = support::test_context().await;
     enabled(&receiver).await;
     apply_sync_event(&receiver, &revive, &HashMap::new())
         .await
         .unwrap();
+    assert_eq!(
+        get_located_note(&receiver, &note.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .location,
+        note_core::NoteLocation::default()
+    );
+    let receiver_folder = create_directory(
+        &receiver,
+        CreateDirectoryInput {
+            parent_id: None,
+            name: "Receiver folder".into(),
+            description: None,
+        },
+    )
+    .await
+    .unwrap();
+    move_notes(
+        &receiver,
+        &receiver_folder.id,
+        vec![MoveNoteEntry {
+            note_id: note.id.clone(),
+            expected_placement_revision: 0,
+        }],
+    )
+    .await
+    .unwrap();
+    assert!(next_sync_event(&receiver).await.unwrap().is_none());
     assert_eq!(
         apply_sync_event(&receiver, &response, &HashMap::new())
             .await
@@ -1266,7 +1327,30 @@ async fn contracts(ctx: &Context, backend: &Arc<dyn StorageBackend>) {
         .await
         .unwrap();
     assert!(get_note(&receiver, &note.id).await.unwrap().is_none());
+    assert!(receiver_storage
+        .session()
+        .await
+        .unwrap()
+        .note_locations(&[note.id.clone()])
+        .await
+        .unwrap()
+        .is_empty());
     assert!(get_note(ctx, &note.id).await.unwrap().is_none());
+    assert!(backend
+        .session()
+        .await
+        .unwrap()
+        .note_locations(&[note.id.clone()])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        get_directory(ctx, &folder.id, DirectoryOverviewOptions::default())
+            .await
+            .unwrap()
+            .directory,
+        folder
+    );
 }
 #[tokio::test]
 async fn turso_snapshot_replication_contracts() {
@@ -1628,6 +1712,8 @@ async fn mutation_family_contracts(ctx: &Context) {
         &ctx,
         ExportData {
             version: 1,
+            directories: None,
+            note_placements: None,
             label_keys: vec![ExportLabelKey {
                 key: "project".into(),
                 description: "Project".into(),

@@ -32,7 +32,7 @@ tower-http = { version = "0.7.1", features = ["fs"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
-yew-duskmoon = "0.11.2"
+yew-duskmoon = "2.5.2"
 base64 = "0.23.1"
 html5ever = "0.40.1"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
@@ -59,6 +59,5 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 flate2 = "1.1.11"
 http-body-util = "0.1.5"
 tar = "0.4.46"
-tarpc = { version = "0.38.0", features = ["serde1", "tokio1", "serde-transport", "serde-transport-bincode"] }
 tower = "0.5.3"
 wiremock = "0.6.5"

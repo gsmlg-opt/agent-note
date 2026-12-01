@@ -165,6 +165,21 @@ pub(crate) fn note_content_type_schema() -> Object {
         .build()
 }
 
+pub(crate) fn directory_scope_schema() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .enum_values(Some(["all", "unfiled", "directory"]))
+        .default(Some(serde_json::json!("all")))
+        .build()
+}
+
+pub(crate) fn recursive_directory_schema() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::Boolean)
+        .default(Some(serde_json::json!(false)))
+        .build()
+}
+
 pub fn rest_router() -> (Router<crate::AppState>, OpenApi) {
     let openapi = OpenApiBuilder::new()
         .info(Info::new("Agent Note HTTP API", env!("CARGO_PKG_VERSION")))
@@ -172,6 +187,10 @@ pub fn rest_router() -> (Router<crate::AppState>, OpenApi) {
             tag(
                 "notes",
                 "Create, list, retrieve, update, search, and download notes",
+            ),
+            tag(
+                "directories",
+                "Organize notes in instance-local virtual directories",
             ),
             tag("trash", "Restore or permanently delete trashed notes"),
             tag("dashboard", "Read dashboard summary data"),

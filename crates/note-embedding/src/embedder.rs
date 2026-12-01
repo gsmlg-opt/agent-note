@@ -1,12 +1,13 @@
 pub type DenseVector = Vec<f32>;
 
 pub const DEFAULT_BGE_M3_MODEL: &str = "bge-m3";
+pub const DEFAULT_EMBEDDING_DIMENSION: usize = 1024;
 
 pub fn embedding_dimension(model: &str) -> usize {
     if is_embeddinggemma2(model) {
         768
     } else {
-        crate::rpc::DEFAULT_EMBEDDING_DIMENSION
+        DEFAULT_EMBEDDING_DIMENSION
     }
 }
 
@@ -26,19 +27,19 @@ pub fn embedding_fingerprint(model: &str) -> String {
 }
 
 impl EmbeddingBackendInfo {
-    pub fn local_stub() -> Self {
+    pub fn disabled() -> Self {
         Self {
-            engine: "local".into(),
-            model: "stub".into(),
-            fingerprint: embedding_fingerprint("stub"),
+            engine: "disabled".into(),
+            model: String::new(),
+            fingerprint: String::new(),
         }
     }
 
-    pub fn local_bge_m3() -> Self {
+    pub fn stub() -> Self {
         Self {
-            engine: "local".into(),
-            model: DEFAULT_BGE_M3_MODEL.into(),
-            fingerprint: embedding_fingerprint(DEFAULT_BGE_M3_MODEL),
+            engine: "stub".into(),
+            model: "stub".into(),
+            fingerprint: embedding_fingerprint("stub"),
         }
     }
 

@@ -18,9 +18,6 @@ bind_addr = "0.0.0.0:6222"
 engine = "embed"
 path = "notes.db"
 
-[embedding]
-engine = "local"
-
 [attachments]
 engine = "filesystem"
 path = "attachments"
@@ -87,7 +84,6 @@ struct FileDatabaseConfig {
 #[serde(deny_unknown_fields)]
 struct FileEmbeddingConfig {
     engine: Option<String>,
-    model_path: Option<PathBuf>,
     base_url: Option<String>,
     model: Option<String>,
     api_key_env: Option<String>,
@@ -130,9 +126,7 @@ impl std::fmt::Debug for DatabaseConfig {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum EmbeddingConfig {
-    Local {
-        model_path: Option<PathBuf>,
-    },
+    Unconfigured,
     OpenAi {
         base_url: String,
         model: String,
@@ -145,10 +139,7 @@ pub enum EmbeddingConfig {
 impl std::fmt::Debug for EmbeddingConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Local { model_path } => formatter
-                .debug_struct("Local")
-                .field("model_path", model_path)
-                .finish(),
+            Self::Unconfigured => formatter.write_str("Unconfigured"),
             Self::OpenAi {
                 model,
                 timeout_secs,
@@ -271,7 +262,6 @@ struct EnvValues {
     database_url: Option<String>,
     database_max_connections: Option<String>,
     embedding_engine: Option<String>,
-    embedding_model_path: Option<PathBuf>,
     embedding_base_url: Option<String>,
     embedding_model: Option<String>,
     embedding_api_key_env: Option<String>,
@@ -297,7 +287,6 @@ pub fn load_runtime_config() -> anyhow::Result<RuntimeConfig> {
         database_url: read_string_env("DATABASE_URL")?,
         database_max_connections: read_string_env("NOTE_DB_MAX_CONNECTIONS")?,
         embedding_engine: read_string_env("NOTE_EMBEDDING_ENGINE")?,
-        embedding_model_path: std::env::var_os("NOTE_MODEL_PATH").map(PathBuf::from),
         embedding_base_url: read_string_env("NOTE_EMBEDDING_BASE_URL")?,
         embedding_model: read_string_env("NOTE_EMBEDDING_MODEL")?,
         embedding_api_key_env: read_string_env("NOTE_EMBEDDING_API_KEY_ENV")?,
@@ -350,7 +339,7 @@ fn resolve_runtime_config(
         .or_else(|| env.bind_addr.clone())
         .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
     let database = resolve_database(file_database, &env, config_base)?;
-    let embedding = resolve_embedding(file_embedding, &env, config_base)?;
+    let embedding = resolve_embedding(file_embedding, &env)?;
     let attachments = resolve_attachments(file_attachments, &env, config_base)?;
     let pdf_export = resolve_pdf_export(file_pdf_export)?;
     let file_sync = file.sync.unwrap_or_default();
@@ -611,30 +600,23 @@ fn resolve_database(
 fn resolve_embedding(
     file: FileEmbeddingConfig,
     env: &EnvValues,
-    config_base: &Path,
 ) -> anyhow::Result<EmbeddingConfig> {
     let (engine, source) = select_engine(
         file.engine.as_deref(),
         env.embedding_engine.as_deref(),
-        "local",
+        "openai",
         "config field embedding.engine",
         "environment variable NOTE_EMBEDDING_ENGINE",
     );
     match engine {
-        "local" => {
-            let model_path = file.model_path.or_else(|| env.embedding_model_path.clone());
-            if let Some(path) = model_path.as_deref() {
-                require_path("embedding.model_path", path)?;
-            }
-            Ok(EmbeddingConfig::Local {
-                model_path: model_path.map(|path| resolve_path(config_base, path)),
-            })
-        }
+        // Older generated configs select title search until an API is configured.
+        "local" => Ok(EmbeddingConfig::Unconfigured),
         "openai" => {
-            let base_url = require_string(
-                "embedding.base_url",
-                file.base_url.or_else(|| env.embedding_base_url.clone()),
-            )?;
+            let base_url = file.base_url.or_else(|| env.embedding_base_url.clone());
+            let Some(base_url) = base_url else {
+                return Ok(EmbeddingConfig::Unconfigured);
+            };
+            let base_url = require_string("embedding.base_url", Some(base_url))?;
             let model = require_string(
                 "embedding.model",
                 Some(
@@ -969,10 +951,7 @@ ca_cert = "certs/ca.pem"
                 path: dir.path().join("dev-data/notes.db"),
             }
         );
-        assert_eq!(
-            config.embedding,
-            EmbeddingConfig::Local { model_path: None }
-        );
+        assert_eq!(config.embedding, EmbeddingConfig::Unconfigured);
         assert_eq!(
             config.attachments,
             AttachmentConfig::Filesystem {
@@ -1122,7 +1101,6 @@ path = "winner-attachments"
             "path",
             "url",
             "max_connections",
-            "model_path",
             "base_url",
             "model",
             "api_key_env",
@@ -1338,89 +1316,27 @@ engine = "filesystem"
     }
 
     #[test]
-    fn local_model_path_uses_file_before_environment_and_resolves_from_config_parent() {
+    fn embedding_base_url_alone_selects_the_openai_adapter() {
         let dir = tempfile::tempdir().unwrap();
-        write_config(
-            dir.path(),
-            "settings/config.toml",
-            r#"[embedding]
-engine = "local"
-model_path = "models/file.onnx"
-"#,
-        );
-
         let config = resolve_runtime_config(
             dir.path(),
             EnvValues {
-                config_path: Some("settings/config.toml".into()),
-                embedding_model_path: Some("models/environment.onnx".into()),
-                ..EnvValues::default()
+                embedding_base_url: Some("http://embedding.test:8000".into()),
+                ..Default::default()
             },
-            false,
+            true,
         )
         .unwrap();
-
         assert_eq!(
             config.embedding,
-            EmbeddingConfig::Local {
-                model_path: Some(dir.path().join("settings/models/file.onnx")),
+            EmbeddingConfig::OpenAi {
+                base_url: "http://embedding.test:8000".into(),
+                model: "bge-m3".into(),
+                api_key_env: None,
+                timeout_secs: 30,
+                max_retries: 3,
             }
         );
-    }
-
-    #[test]
-    fn local_model_path_falls_back_to_environment_and_resolves_from_config_parent() {
-        let dir = tempfile::tempdir().unwrap();
-        write_config(
-            dir.path(),
-            "settings/config.toml",
-            r#"[embedding]
-engine = "local"
-"#,
-        );
-
-        let config = resolve_runtime_config(
-            dir.path(),
-            EnvValues {
-                config_path: Some("settings/config.toml".into()),
-                embedding_model_path: Some("models/environment.onnx".into()),
-                ..EnvValues::default()
-            },
-            false,
-        )
-        .unwrap();
-
-        assert_eq!(
-            config.embedding,
-            EmbeddingConfig::Local {
-                model_path: Some(dir.path().join("settings/models/environment.onnx")),
-            }
-        );
-    }
-
-    #[test]
-    fn local_model_path_rejects_an_explicit_blank_value() {
-        let dir = tempfile::tempdir().unwrap();
-        write_config(
-            dir.path(),
-            "config.toml",
-            r#"[embedding]
-engine = "local"
-model_path = ""
-"#,
-        );
-
-        let error = resolve_runtime_config(
-            dir.path(),
-            EnvValues {
-                config_path: Some("config.toml".into()),
-                ..EnvValues::default()
-            },
-            false,
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("embedding.model_path"));
     }
 
     #[test]
@@ -1453,10 +1369,7 @@ path = "attachments"
         .unwrap();
 
         assert!(matches!(config.database, DatabaseConfig::Embed { .. }));
-        assert_eq!(
-            config.embedding,
-            EmbeddingConfig::Local { model_path: None }
-        );
+        assert_eq!(config.embedding, EmbeddingConfig::Unconfigured);
         assert!(matches!(
             config.attachments,
             AttachmentConfig::Filesystem { .. }
@@ -1575,7 +1488,7 @@ url = "postgresql://agent:{PASSWORD}@database/notes
                 url: format!("postgresql://agent:{PASSWORD}@database/notes"),
                 max_connections: 10,
             },
-            embedding: EmbeddingConfig::Local { model_path: None },
+            embedding: EmbeddingConfig::Unconfigured,
             attachments: AttachmentConfig::Filesystem {
                 path: "/tmp/attachments".into(),
             },
@@ -1635,7 +1548,7 @@ url = "postgresql://agent:{PASSWORD}@database/notes
             database: DatabaseConfig::Embed {
                 path: "/tmp/notes.db".into(),
             },
-            embedding: EmbeddingConfig::Local { model_path: None },
+            embedding: EmbeddingConfig::Unconfigured,
             attachments: AttachmentConfig::S3 {
                 bucket: "agent-note".into(),
                 prefix: "attachments".into(),

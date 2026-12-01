@@ -32,6 +32,18 @@ pub(crate) async fn finish_transaction<T>(
 }
 
 pub async fn save_note(ctx: &Context, input: SaveNoteInput) -> anyhow::Result<Note> {
+    Ok(save_note_in_directory(ctx, input, None).await?.note)
+}
+
+pub async fn save_note_in_directory(
+    ctx: &Context,
+    input: SaveNoteInput,
+    directory_id: Option<String>,
+) -> anyhow::Result<crate::Located<Note>> {
+    let directory_id = directory_id
+        .as_deref()
+        .map(crate::validate_directory_id)
+        .transpose()?;
     let session = ctx.storage().session().await?;
 
     let existing_label_keys = session.list_label_keys().await?;
@@ -110,6 +122,9 @@ pub async fn save_note(ctx: &Context, input: SaveNoteInput) -> anyhow::Result<No
         }
     };
     let transaction_result = async {
+        if let Some(directory_id) = directory_id.as_deref() {
+            crate::ensure_directory_exists(transaction.as_ref(), directory_id).await?;
+        }
         let config = transaction.get_system_config().await?;
         if config.duplicate_check.enabled {
             for rule in &config.duplicate_check.rules {
@@ -161,6 +176,17 @@ pub async fn save_note(ctx: &Context, input: SaveNoteInput) -> anyhow::Result<No
                 deleted_at: None,
             })
             .await?;
+        let mut location = note_core::NoteLocation::default();
+        if let Some(directory_id) = directory_id.filter(|id| id != note_core::ROOT_DIRECTORY_ID) {
+            location = note_core::NoteLocation {
+                directory_id,
+                placement_revision: 1,
+                placement_updated_at: Some(now),
+            };
+            if !transaction.set_note_location(&id, &location, 0).await? {
+                return Err(crate::unexpected_cas());
+            }
+        }
         let queued =
             crate::sync_note_embedding_jobs(transaction.as_ref(), &id, &chunks, note_revision, now)
                 .await?;
@@ -169,11 +195,11 @@ pub async fn save_note(ctx: &Context, input: SaveNoteInput) -> anyhow::Result<No
         }
         crate::sync::capture_note(ctx, transaction.as_ref(), &id, false).await?;
         let resolved_labels: Vec<Label> = transaction.labels_for_note(&id).await?;
-        anyhow::Ok((queued, resolved_labels))
+        anyhow::Ok((queued, resolved_labels, location))
     }
     .await;
 
-    let (queued, resolved_labels) = match transaction_result {
+    let (queued, resolved_labels, location) = match transaction_result {
         Ok(result) => match transaction.commit().await {
             Ok(()) => result,
             Err(error) => {
@@ -197,15 +223,21 @@ pub async fn save_note(ctx: &Context, input: SaveNoteInput) -> anyhow::Result<No
         ctx.wake_embedding_jobs();
     }
 
-    Ok(Note {
-        id,
-        title: input.title,
-        content: input.content,
-        attachments: published_attachments.attachments,
-        labels: resolved_labels,
-        created_at: now,
-        updated_at: now,
-        revision: note_revision,
-        deleted_at: None,
+    if location.placement_revision > 0 {
+        ctx.notify_directory_mutated();
+    }
+    Ok(crate::Located {
+        location,
+        note: Note {
+            id,
+            title: input.title,
+            content: input.content,
+            attachments: published_attachments.attachments,
+            labels: resolved_labels,
+            created_at: now,
+            updated_at: now,
+            revision: note_revision,
+            deleted_at: None,
+        },
     })
 }

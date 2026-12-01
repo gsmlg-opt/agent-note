@@ -72,13 +72,20 @@ pub const ORG_TOOL_NAMES: [&str; 40] = [
     "org_list_events",
 ];
 
-pub const NOTE_TOOL_NAMES: [&str; 12] = [
+pub const NOTE_TOOL_NAMES: [&str; 19] = [
     "bulk_update_note_labels",
+    "count_notes",
+    "create_directory",
+    "delete_directory",
     "delete_note",
     "delete_note_attachment",
+    "get_directory",
     "get_note",
     "get_note_attachment_content",
+    "list_directories",
     "list_notes",
+    "move_notes",
+    "patch_directory",
     "patch_note",
     "put_note_attachment",
     "read_note_lines",

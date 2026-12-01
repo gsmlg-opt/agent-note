@@ -118,6 +118,53 @@ async fn empty_label_collection_returns_without_embedding() {
 }
 
 #[tokio::test]
+async fn title_only_search_ignores_persisted_vectors_and_leaves_queued_work_pending() {
+    let (enabled, storage, dir) = test_context().await;
+    let disabled = note_pipelines::Context::without_embedding(
+        storage,
+        Arc::new(note_attachments::FilesystemAttachmentStore::new(
+            dir.path().join("attachments"),
+        )),
+    );
+    let indexed = save_note(
+        &enabled,
+        SaveNoteInput {
+            title: "Quartz manual".into(),
+            content: "Amphibole specimens".into(),
+            attachments: vec![],
+            labels: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(drain_embedding_jobs(&enabled, 10).await.unwrap(), 1);
+
+    let pending = save_note(
+        &disabled,
+        SaveNoteInput {
+            title: "Later indexing".into(),
+            content: "Pending work".into(),
+            attachments: vec![],
+            labels: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(drain_embedding_jobs(&disabled, 10).await.unwrap(), 0);
+    let results = search_notes(&disabled, "Quartz", 10).await.unwrap();
+    assert_eq!(results[0].note.id, indexed.id);
+    assert!(search_notes(&disabled, "Amphibole", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let completed = note_pipelines::process_next_embedding_job(&enabled)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.note_id, pending.id);
+}
+
+#[tokio::test]
 async fn search_returns_saved_notes_with_fused_scores() {
     let (ctx, _backend, _dir) = test_context().await;
     save_note(

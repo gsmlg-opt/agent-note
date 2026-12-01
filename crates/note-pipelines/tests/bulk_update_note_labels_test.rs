@@ -235,7 +235,7 @@ fn traced_context(
     let ctx = Context::with_embedding_job_notifier(
         traced.clone(),
         Arc::new(StubEmbedder),
-        EmbeddingBackendInfo::local_bge_m3(),
+        EmbeddingBackendInfo::stub(),
         Arc::new(EventNotifier::new(events)),
         Arc::new(FilesystemAttachmentStore::new(
             dir.path().join("attachments"),

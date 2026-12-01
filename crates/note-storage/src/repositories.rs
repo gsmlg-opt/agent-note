@@ -261,8 +261,92 @@ pub enum OrgDocumentOwnershipMoveResult {
     },
 }
 
+fn unsupported_directories() -> StorageError {
+    StorageError::new(
+        StorageErrorKind::UnsupportedSchema,
+        "virtual note directories unsupported",
+    )
+}
+
 #[async_trait::async_trait]
 pub trait NotesRepository: Send + Sync {
+    async fn all_directories(&self) -> StorageResult<Vec<note_core::Directory>> {
+        Err(unsupported_directories())
+    }
+    /// Writes require an enclosing immediate transaction.
+    async fn insert_directory(&self, _directory: &note_core::Directory) -> StorageResult<()> {
+        Err(unsupported_directories())
+    }
+    /// Updates a directory only if its revision still matches.
+    async fn update_directory(
+        &self,
+        _directory: &note_core::Directory,
+        _expected_revision: i64,
+    ) -> StorageResult<bool> {
+        Err(unsupported_directories())
+    }
+    async fn delete_directory(&self, _id: &str, _expected_revision: i64) -> StorageResult<bool> {
+        Err(unsupported_directories())
+    }
+    /// Returns explicit placements. An absent row means the note is implicitly in root.
+    async fn note_locations(
+        &self,
+        _note_ids: &[String],
+    ) -> StorageResult<HashMap<String, note_core::NoteLocation>> {
+        Ok(HashMap::new())
+    }
+    /// A revision of zero inserts a missing row. Other revisions update by CAS.
+    async fn set_note_location(
+        &self,
+        _note_id: &str,
+        _location: &note_core::NoteLocation,
+        _expected_revision: i64,
+    ) -> StorageResult<bool> {
+        Err(unsupported_directories())
+    }
+    /// Direct active and deleted note counts, including implicit root placements.
+    async fn directory_note_counts(&self, _directory_id: &str) -> StorageResult<(usize, usize)> {
+        Err(unsupported_directories())
+    }
+    /// Active note IDs assigned to any of the directories, including implicit root placements.
+    async fn directory_note_ids(&self, _directory_ids: &[String]) -> StorageResult<Vec<String>> {
+        Err(unsupported_directories())
+    }
+    async fn note_summaries_by_ids(
+        &self,
+        ids: &[String],
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> StorageResult<Vec<note_core::NoteListItem>> {
+        let mut notes = Vec::new();
+        for id in ids.iter().collect::<HashSet<_>>() {
+            if let Some(note) = self
+                .get_note(id)
+                .await?
+                .filter(|note| note.deleted_at.is_none())
+            {
+                notes.push(note_core::NoteListItem {
+                    id: note.id,
+                    title: note.title,
+                    labels: note.labels,
+                    created_at: note.created_at,
+                    updated_at: note.updated_at,
+                    revision: note.revision,
+                    deleted_at: note.deleted_at,
+                });
+            }
+        }
+        notes.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        Ok(notes
+            .into_iter()
+            .skip(offset.unwrap_or_default().max(0) as usize)
+            .take(
+                limit
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(usize::MAX),
+            )
+            .collect())
+    }
     /// Includes soft deleted notes. Used only by replication inside an immediate transaction.
     async fn get_sync_note(&self, id: &str) -> StorageResult<Option<note_core::Note>> {
         self.get_note(id).await

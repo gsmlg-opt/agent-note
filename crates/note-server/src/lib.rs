@@ -1,5 +1,6 @@
 pub mod app_state;
 pub mod config;
+mod directories_api;
 pub mod export;
 mod export_api;
 mod labels_api;

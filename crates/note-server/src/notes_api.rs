@@ -1,3 +1,4 @@
+use crate::directories_api::{DirectoryApiError, DirectoryBreadcrumbDto};
 use axum::{
     body::Body,
     extract::{
@@ -9,17 +10,18 @@ use axum::{
     routing::get as route_get,
     Json,
 };
-use note_core::{Note, NoteAttachment, NoteListItem};
+use note_core::{DirectoryScope, Note, NoteAttachment, NoteListItem};
 use note_pipelines::{
     batch_delete_notes, batch_update_note_labels, bulk_update_note_labels,
-    category_label_summaries, count_notes, delete_note, embedding_dashboard_status,
-    get_note_attachment, get_note_markdown, get_note_metadata, label_note_counts,
-    list_deleted_note_summaries, list_label_keys, list_note_summaries, normalized_list_limit,
-    normalized_list_offset, permanently_delete_note, restore_notes, save_note,
-    search_notes_filtered, update_note, BatchDeleteNotesInput, BatchLabelAction, BatchNoteTarget,
-    BatchNoteTargetsValidationError, BatchUpdateNoteLabelsInput, BulkUpdateNoteLabelsInput,
-    BulkUpdateNoteLabelsValidationError, Context, ListNotesParams, NoteMutationNotifier,
-    RestoreNoteInput, SaveNoteInput,
+    category_label_summaries, count_notes, count_notes_scoped, delete_note,
+    embedding_dashboard_status, get_located_note, get_note_attachment, get_note_markdown,
+    label_note_counts, list_label_keys, list_located_deleted_note_summaries_scoped,
+    list_located_note_summaries, list_note_summaries, normalized_list_limit,
+    normalized_list_offset, parse_directory_scope, permanently_delete_note, restore_notes,
+    save_note_in_directory, search_notes_scoped, update_note, BatchDeleteNotesInput,
+    BatchLabelAction, BatchNoteTarget, BatchNoteTargetsValidationError, BatchUpdateNoteLabelsInput,
+    BulkUpdateNoteLabelsInput, BulkUpdateNoteLabelsValidationError, Context, DirectoryError,
+    ListNotesParams, Located, NoteMutationNotifier, RestoreNoteInput, SaveNoteInput,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -48,6 +50,8 @@ pub struct SaveNoteRequest {
     #[serde(default)]
     #[schema(schema_with = crate::openapi::label_pairs_with_empty_default_schema)]
     pub labels: Vec<(String, String)>,
+    /// Omit to create an unfiled note.
+    pub directory_id: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -302,6 +306,8 @@ struct SaveNoteRequestDocumentation {
         required = false
     )]
     labels: Vec<(String, String)>,
+    /// Omit to create an unfiled note.
+    directory_id: Option<String>,
 }
 
 #[derive(utoipa::ToSchema)]
@@ -342,6 +348,9 @@ impl TryFrom<AttachmentRequest> for NoteAttachment {
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct SaveNoteResponse {
     pub id: String,
+    pub directory_id: String,
+    pub placement_revision: i64,
+    pub placement_updated_at: Option<i64>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -592,6 +601,16 @@ pub struct NoteDto {
     pub created_at: i64,
     pub updated_at: i64,
     pub revision: i64,
+    /// Directory ID returned when opening a note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory_id: Option<String>,
+    /// Revision for directory moves, independent of the content revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement_revision: Option<i64>,
+    pub placement_updated_at: Option<i64>,
+    /// Directory path returned when opening a note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) breadcrumbs: Option<Vec<DirectoryBreadcrumbDto>>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -629,6 +648,10 @@ impl From<Note> for NoteDto {
             created_at: note.created_at,
             updated_at: note.updated_at,
             revision: note.revision,
+            directory_id: None,
+            placement_revision: None,
+            placement_updated_at: None,
+            breadcrumbs: None,
         }
     }
 }
@@ -642,10 +665,13 @@ pub struct NoteListDto {
     pub created_at: i64,
     pub updated_at: i64,
     pub revision: i64,
+    pub directory_id: String,
+    pub placement_revision: i64,
+    pub placement_updated_at: Option<i64>,
 }
 
-impl From<NoteListItem> for NoteListDto {
-    fn from(note: NoteListItem) -> Self {
+impl From<Located<NoteListItem>> for NoteListDto {
+    fn from(Located { note, location }: Located<NoteListItem>) -> Self {
         Self {
             id: note.id,
             title: note.title,
@@ -657,6 +683,9 @@ impl From<NoteListItem> for NoteListDto {
             created_at: note.created_at,
             updated_at: note.updated_at,
             revision: note.revision,
+            directory_id: location.directory_id,
+            placement_revision: location.placement_revision,
+            placement_updated_at: location.placement_updated_at,
         }
     }
 }
@@ -671,10 +700,13 @@ pub struct TrashNoteDto {
     pub updated_at: i64,
     pub deleted_at: i64,
     pub revision: i64,
+    pub directory_id: String,
+    pub placement_revision: i64,
+    pub placement_updated_at: Option<i64>,
 }
 
-impl From<NoteListItem> for TrashNoteDto {
-    fn from(note: NoteListItem) -> Self {
+impl From<Located<NoteListItem>> for TrashNoteDto {
+    fn from(Located { note, location }: Located<NoteListItem>) -> Self {
         Self {
             id: note.id,
             title: note.title,
@@ -689,6 +721,9 @@ impl From<NoteListItem> for TrashNoteDto {
                 .deleted_at
                 .expect("trash queries only return deleted notes"),
             revision: note.revision,
+            directory_id: location.directory_id,
+            placement_revision: location.placement_revision,
+            placement_updated_at: location.placement_updated_at,
         }
     }
 }
@@ -1113,7 +1148,8 @@ async fn dashboard_handler(
     request_body = SaveNoteRequestDocumentation,
     responses(
         (status = 200, description = "Note saved", body = SaveNoteResponse),
-        (status = 400, description = "Invalid note", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid note or directory ID", content((String = "text/plain"), (DirectoryApiError = "application/json"))),
+        (status = 404, description = "Directory not found", body = DirectoryApiError),
         (status = 409, description = "Duplicate note", body = String, content_type = "text/plain"),
         (status = 500, description = "Server error", body = String, content_type = "text/plain")
     )
@@ -1121,15 +1157,12 @@ async fn dashboard_handler(
 async fn save_note_handler(
     State(ctx): State<Arc<Context>>,
     req: Result<Json<SaveNoteRequest>, JsonRejection>,
-) -> Result<Json<SaveNoteResponse>, (axum::http::StatusCode, String)> {
-    let Json(req) = req.map_err(|_| {
-        (
-            axum::http::StatusCode::BAD_REQUEST,
-            "invalid note request".into(),
-        )
-    })?;
-    let attachments = decode_attachment_requests(req.attachments)?;
-    let note = save_note(
+) -> Result<Json<SaveNoteResponse>, Response> {
+    let Json(req) =
+        req.map_err(|_| (StatusCode::BAD_REQUEST, "invalid note request").into_response())?;
+    let attachments =
+        decode_attachment_requests(req.attachments).map_err(IntoResponse::into_response)?;
+    let Located { note, location } = save_note_in_directory(
         &ctx,
         SaveNoteInput {
             title: req.title,
@@ -1137,9 +1170,13 @@ async fn save_note_handler(
             attachments,
             labels: req.labels,
         },
+        req.directory_id,
     )
     .await
     .map_err(|e| {
+        if top_level_error::<DirectoryError>(&e).is_some() {
+            return DirectoryApiError::from(e).into_response();
+        }
         // Validation failures are the caller's fault (400); anything else (DB txn, insert,
         // enqueue) is an infra failure (500). save_note preserves the typed ValidationError
         // in the anyhow chain, so we downcast to tell them apart.
@@ -1153,10 +1190,15 @@ async fn save_note_handler(
         } else {
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
         };
-        (status, e.to_string())
+        (status, e.to_string()).into_response()
     })?;
     invalidate_dashboard_cache();
-    Ok(Json(SaveNoteResponse { id: note.id }))
+    Ok(Json(SaveNoteResponse {
+        id: note.id,
+        directory_id: location.directory_id,
+        placement_revision: location.placement_revision,
+        placement_updated_at: location.placement_updated_at,
+    }))
 }
 
 #[utoipa::path(
@@ -1328,6 +1370,14 @@ pub struct ListNotesQuery {
     /// preserves legacy selector meanings while reserved characters, empty values, and whitespace round-trip.
     #[serde(default)]
     pub label: Option<String>,
+    /// Note scope. Omitting it selects all notes.
+    #[param(schema_with = crate::openapi::directory_scope_schema)]
+    pub scope: Option<String>,
+    /// Required for scope=directory.
+    pub directory_id: Option<String>,
+    /// Include descendants when scope=directory. Defaults to false.
+    #[param(schema_with = crate::openapi::recursive_directory_schema)]
+    pub recursive: Option<String>,
 }
 
 #[derive(Deserialize, Default, utoipa::IntoParams)]
@@ -1347,6 +1397,14 @@ struct CountNotesQuery {
     /// Accepted and validated for compatibility; values do not affect the count.
     #[serde(default)]
     offset: Option<i64>,
+    /// Note scope. Omitting it selects all notes.
+    #[param(schema_with = crate::openapi::directory_scope_schema)]
+    scope: Option<String>,
+    /// Required for scope=directory.
+    directory_id: Option<String>,
+    /// Include descendants when scope=directory. Defaults to false.
+    #[param(schema_with = crate::openapi::recursive_directory_schema)]
+    recursive: Option<String>,
 }
 
 #[utoipa::path(
@@ -1356,21 +1414,29 @@ struct CountNotesQuery {
     params(ListNotesQuery),
     responses(
         (status = 200, description = "Notes", body = Vec<NoteListDto>),
-        (status = 400, description = "Invalid label selector", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid label selector or scope", content((String = "text/plain"), (DirectoryApiError = "application/json"))),
+        (status = 404, description = "Directory not found", body = DirectoryApiError),
         (status = 500, description = "Server error", body = String, content_type = "text/plain")
     )
 )]
 async fn list_notes_handler(
     State(ctx): State<Arc<Context>>,
-    Query(req): Query<ListNotesQuery>,
-) -> Result<Json<Vec<NoteListDto>>, (axum::http::StatusCode, String)> {
-    let notes = list_note_summaries(
+    query: Result<Query<ListNotesQuery>, QueryRejection>,
+) -> Result<Json<Vec<NoteListDto>>, Response> {
+    let Query(req) = query.map_err(IntoResponse::into_response)?;
+    let scope = parse_note_query_scope(
+        req.scope.as_deref(),
+        req.directory_id,
+        req.recursive.as_deref(),
+    )?;
+    let notes = list_located_note_summaries(
         &ctx,
         ListNotesParams {
             limit: Some(normalized_list_limit(req.limit)),
             offset: Some(normalized_list_offset(req.offset)),
             label: req.label,
         },
+        scope,
     )
     .await
     .map_err(map_note_read_error)?;
@@ -1389,15 +1455,22 @@ pub struct CountNotesResponse {
     params(CountNotesQuery),
     responses(
         (status = 200, description = "Note count", body = CountNotesResponse),
-        (status = 400, description = "Invalid compatibility query value", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid compatibility query value or scope", content((String = "text/plain"), (DirectoryApiError = "application/json"))),
+        (status = 404, description = "Directory not found", body = DirectoryApiError),
         (status = 500, description = "Server error", body = String, content_type = "text/plain")
     )
 )]
 async fn count_notes_handler(
     State(ctx): State<Arc<Context>>,
-    Query(req): Query<ListNotesQuery>,
-) -> Result<Json<CountNotesResponse>, (axum::http::StatusCode, String)> {
-    let total = count_notes(&ctx, req.label)
+    query: Result<Query<CountNotesQuery>, QueryRejection>,
+) -> Result<Json<CountNotesResponse>, Response> {
+    let Query(req) = query.map_err(IntoResponse::into_response)?;
+    let scope = parse_note_query_scope(
+        req.scope.as_deref(),
+        req.directory_id,
+        req.recursive.as_deref(),
+    )?;
+    let total = count_notes_scoped(&ctx, req.label, scope)
         .await
         .map_err(map_note_read_error)?;
     Ok(Json(CountNotesResponse { total }))
@@ -1418,11 +1491,17 @@ async fn get_note_handler(
     State(ctx): State<Arc<Context>>,
     Path(id): Path<String>,
 ) -> Result<Json<NoteDto>, (axum::http::StatusCode, String)> {
-    match get_note_metadata(&ctx, &id)
+    match get_located_note(&ctx, &id)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     {
-        Some(note) => Ok(Json(NoteDto::from(note))),
+        Some((Located { note, location }, breadcrumbs)) => Ok(Json(NoteDto {
+            directory_id: Some(location.directory_id),
+            placement_revision: Some(location.placement_revision),
+            placement_updated_at: location.placement_updated_at,
+            breadcrumbs: Some(breadcrumbs.into_iter().map(Into::into).collect()),
+            ..note.into()
+        })),
         None => Err((axum::http::StatusCode::NOT_FOUND, "note not found".into())),
     }
 }
@@ -1650,21 +1729,44 @@ async fn delete_note_handler(
     }
 }
 
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct TrashScopeQuery {
+    /// Note scope. Omitting it selects trash across all directories.
+    #[param(schema_with = crate::openapi::directory_scope_schema)]
+    scope: Option<String>,
+    /// Required for scope=directory.
+    directory_id: Option<String>,
+    /// Include descendants when scope=directory. Defaults to false.
+    #[param(schema_with = crate::openapi::recursive_directory_schema)]
+    recursive: Option<String>,
+}
+
 #[utoipa::path(
     get,
     path = "/api/trash",
     tag = "trash",
+    params(TrashScopeQuery),
     responses(
         (status = 200, description = "Trashed notes", body = Vec<TrashNoteDto>),
+        (status = 400, description = "Invalid scope", body = DirectoryApiError),
+        (status = 404, description = "Directory not found", body = DirectoryApiError),
         (status = 500, description = "Server error", body = String, content_type = "text/plain")
     )
 )]
 async fn list_deleted_notes_handler(
     State(ctx): State<Arc<Context>>,
-) -> Result<Json<Vec<TrashNoteDto>>, (axum::http::StatusCode, String)> {
-    let notes = list_deleted_note_summaries(&ctx)
+    query: Result<Query<TrashScopeQuery>, QueryRejection>,
+) -> Result<Json<Vec<TrashNoteDto>>, Response> {
+    let Query(req) = query.map_err(IntoResponse::into_response)?;
+    let scope = parse_note_query_scope(
+        req.scope.as_deref(),
+        req.directory_id,
+        req.recursive.as_deref(),
+    )?;
+    let notes = list_located_deleted_note_summaries_scoped(&ctx, scope)
         .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(map_note_read_error)?;
     Ok(Json(notes.into_iter().map(TrashNoteDto::from).collect()))
 }
 
@@ -1762,6 +1864,13 @@ pub struct SearchQuery {
     /// preserves legacy selector meanings while reserved characters, empty values, and whitespace round-trip.
     #[serde(default)]
     pub label: Option<String>,
+    /// Note scope. Omitting it selects all notes.
+    #[schema(schema_with = crate::openapi::directory_scope_schema)]
+    pub scope: Option<String>,
+    /// Required for scope=directory.
+    pub directory_id: Option<String>,
+    /// Include descendants when scope=directory. Defaults to false.
+    pub recursive: Option<bool>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -1774,6 +1883,9 @@ pub struct SearchResultDto {
     pub updated_at: i64,
     pub revision: i64,
     pub score: f32, // fused RRF score — label as such in any client UI, not "similarity" (docs/design.md §7)
+    pub directory_id: String,
+    pub placement_revision: i64,
+    pub placement_updated_at: Option<i64>,
 }
 
 #[utoipa::path(
@@ -1783,21 +1895,29 @@ pub struct SearchResultDto {
     request_body = SearchQuery,
     responses(
         (status = 200, description = "Search results", body = Vec<SearchResultDto>),
-        (status = 400, description = "Invalid label selector", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid label selector or scope", content((String = "text/plain"), (DirectoryApiError = "application/json"))),
+        (status = 404, description = "Directory not found", body = DirectoryApiError),
         (status = 500, description = "Server error", body = String, content_type = "text/plain")
     )
 )]
 async fn search_handler(
     State(ctx): State<Arc<Context>>,
-    Json(req): Json<SearchQuery>,
-) -> Result<Json<Vec<SearchResultDto>>, (axum::http::StatusCode, String)> {
-    let results = search_notes_filtered(&ctx, &req.query, req.limit, req.label)
+    request: Result<Json<SearchQuery>, JsonRejection>,
+) -> Result<Json<Vec<SearchResultDto>>, Response> {
+    let Json(req) = request.map_err(|error| match error {
+        JsonRejection::JsonDataError(_) => {
+            DirectoryApiError::invalid_request("Invalid note search parameters").into_response()
+        }
+        _ => error.into_response(),
+    })?;
+    let scope = parse_note_scope(req.scope.as_deref(), req.directory_id, req.recursive)?;
+    let results = search_notes_scoped(&ctx, &req.query, req.limit, req.label, scope)
         .await
         .map_err(map_note_read_error)?;
     Ok(Json(
         results
             .into_iter()
-            .map(|r| SearchResultDto {
+            .map(|Located { note: r, location }| SearchResultDto {
                 id: r.note.id,
                 title: r.note.title,
                 labels: r
@@ -1810,12 +1930,38 @@ async fn search_handler(
                 updated_at: r.note.updated_at,
                 revision: r.note.revision,
                 score: r.score,
+                directory_id: location.directory_id,
+                placement_revision: location.placement_revision,
+                placement_updated_at: location.placement_updated_at,
             })
             .collect(),
     ))
 }
 
-fn map_note_read_error(error: anyhow::Error) -> (axum::http::StatusCode, String) {
+fn parse_note_scope(
+    scope: Option<&str>,
+    directory_id: Option<String>,
+    recursive: Option<bool>,
+) -> Result<DirectoryScope, Response> {
+    parse_directory_scope(scope, directory_id, recursive)
+        .map_err(|error| DirectoryApiError::from(&error).into_response())
+}
+
+fn parse_note_query_scope(
+    scope: Option<&str>,
+    directory_id: Option<String>,
+    recursive: Option<&str>,
+) -> Result<DirectoryScope, Response> {
+    let recursive = recursive.map(str::parse).transpose().map_err(|_| {
+        DirectoryApiError::invalid_request("recursive must be true or false").into_response()
+    })?;
+    parse_note_scope(scope, directory_id, recursive)
+}
+
+fn map_note_read_error(error: anyhow::Error) -> Response {
+    if top_level_error::<DirectoryError>(&error).is_some() {
+        return DirectoryApiError::from(error).into_response();
+    }
     let status = if error
         .downcast_ref::<note_core::LabelSelectorParseError>()
         .is_some()
@@ -1824,7 +1970,7 @@ fn map_note_read_error(error: anyhow::Error) -> (axum::http::StatusCode, String)
     } else {
         axum::http::StatusCode::INTERNAL_SERVER_ERROR
     };
-    (status, error.to_string())
+    (status, error.to_string()).into_response()
 }
 
 #[utoipa::path(
@@ -1885,6 +2031,7 @@ where
         // the standard pattern for structured search params.
         .routes(routes!(search_handler))
         .routes(routes!(render_handler))
+        .merge(crate::directories_api::router::<S>())
 }
 
 #[cfg(test)]
@@ -2226,6 +2373,88 @@ mod tests {
         serde_json::to_value(openapi).unwrap()
     }
 
+    #[tokio::test]
+    async fn virtual_directory_routes_preserve_note_content_and_report_stale_moves() {
+        let (app, _ctx, _dir) = test_app().await;
+        let response = app
+            .clone()
+            .oneshot(post("/api/directories", r#"{"name":"Research"}"#))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let directory: Value = serde_json::from_slice(&body).unwrap();
+        let directory_id = directory["id"].as_str().unwrap();
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/api/notes",
+                &serde_json::json!({"title": "Document", "content": "Body", "directory_id": directory_id}).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let note: Value = serde_json::from_slice(&body).unwrap();
+        let note_id = note["id"].as_str().unwrap();
+        assert_eq!(note["placement_revision"], 1);
+
+        let response = app
+            .clone()
+            .oneshot(get(&format!("/api/directories/{directory_id}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let overview: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(overview["active_note_count"], 1);
+        assert_eq!(overview["notes"][0]["id"], note_id);
+        assert!(overview["notes"][0].get("content").is_none());
+        let root = overview["root_directory_id"].as_str().unwrap();
+
+        for expected_revision in [1, 0] {
+            let response = app
+                .clone()
+                .oneshot(post(
+                    "/api/notes/move",
+                    &serde_json::json!({"directory_id": root, "entries": [{"note_id": note_id, "expected_placement_revision": expected_revision}]}).to_string(),
+                ))
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            if expected_revision == 1 {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(result["entries"][0]["placement_revision"], 2);
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(result["code"], "stale_placement_revision");
+            }
+        }
+
+        let response = app
+            .clone()
+            .oneshot(get(&format!("/api/notes/{note_id}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["directory_id"], root);
+        assert_eq!(detail["content"], "Body");
+        assert_eq!(detail["revision"], 1);
+
+        let response = app
+            .oneshot(get("/api/notes/count?scope=unfiled&recursive=false"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["code"], "invalid_directory_request");
+    }
+
     fn operation_parameter<'a>(operation: &'a Value, name: &str) -> &'a Value {
         operation["parameters"]
             .as_array()
@@ -2241,6 +2470,9 @@ mod tests {
 
         for (path, methods) in [
             ("/api/notes", &["get", "post"][..]),
+            ("/api/directories", &["get", "post"][..]),
+            ("/api/directories/{id}", &["get", "patch", "delete"][..]),
+            ("/api/notes/move", &["post"][..]),
             ("/api/notes/bulk-labels", &["post"][..]),
             ("/api/notes/batch-labels", &["post"][..]),
             ("/api/notes/batch-delete", &["post"][..]),
@@ -2518,7 +2750,7 @@ mod tests {
 
         let count = &document["paths"]["/api/notes/count"]["get"];
         let count_parameters = count["parameters"].as_array().unwrap();
-        assert_eq!(count_parameters.len(), 3);
+        assert_eq!(count_parameters.len(), 6);
         assert_eq!(operation_parameter(count, "label")["required"], false);
         for name in ["limit", "offset"] {
             let parameter = operation_parameter(count, name);
@@ -2526,6 +2758,23 @@ mod tests {
             let description = parameter["description"].as_str().unwrap();
             assert!(description.contains("compatibility"));
             assert!(description.contains("do not affect the count"));
+        }
+
+        for operation in [list, count] {
+            let scope = operation_parameter(operation, "scope");
+            assert_eq!(scope["schema"]["default"], "all");
+            assert_eq!(
+                scope["schema"]["enum"],
+                serde_json::json!(["all", "unfiled", "directory"])
+            );
+            assert_eq!(
+                operation_parameter(operation, "directory_id")["required"],
+                false
+            );
+            assert_eq!(
+                operation_parameter(operation, "recursive")["schema"]["type"],
+                "boolean"
+            );
         }
 
         let bad_query = &count["responses"]["400"]["content"]["text/plain"];

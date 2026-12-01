@@ -273,6 +273,8 @@ macro_rules! impl_forward_repository {
 
 impl_forward_repository! {
     NotesRepository {
+        fn all_directories() -> Vec<note_core::Directory>;
+        fn note_locations(note_ids: &[String]) -> HashMap<String, note_core::NoteLocation>;
         fn get_sync_note(id: &str) -> Option<note_core::Note>;
         fn list_sync_note_ids(after: Option<&str>, limit: usize) -> Vec<String>;
         fn put_sync_note(note: NewNote<'_>) -> ();
@@ -643,6 +645,7 @@ pub struct ControlledAttachmentStore {
     events: EventLog,
     fail_publish: AtomicBool,
     race_note_on_next_put: Mutex<Option<String>>,
+    purge_note_on_next_put: Mutex<Option<String>>,
     read_contents: Mutex<HashMap<(String, String), Vec<u8>>>,
     read_failures: Mutex<HashMap<(String, String), VecDeque<String>>>,
     read_path_races: Mutex<HashMap<(String, String), VecDeque<Vec<(String, String)>>>>,
@@ -661,6 +664,7 @@ impl ControlledAttachmentStore {
             events,
             fail_publish: AtomicBool::new(false),
             race_note_on_next_put: Mutex::new(None),
+            purge_note_on_next_put: Mutex::new(None),
             read_contents: Mutex::new(HashMap::new()),
             read_failures: Mutex::new(HashMap::new()),
             read_path_races: Mutex::new(HashMap::new()),
@@ -717,6 +721,10 @@ impl ControlledAttachmentStore {
 
     pub fn race_note_on_next_put(&self, note_id: &str) {
         *self.race_note_on_next_put.lock().unwrap() = Some(note_id.to_string());
+    }
+
+    pub fn purge_note_on_next_put(&self, note_id: &str) {
+        *self.purge_note_on_next_put.lock().unwrap() = Some(note_id.to_string());
     }
 
     pub fn set_read_content(&self, note_id: &str, path: &str, content: &[u8]) {
@@ -800,6 +808,12 @@ impl AttachmentStore for ControlledAttachmentStore {
                 .lock()
                 .unwrap()
                 .push(format!("race_note_on_put:{note_id}"));
+        }
+        let purged_note_id = self.purge_note_on_next_put.lock().unwrap().take();
+        if let Some(note_id) = purged_note_id {
+            let transaction = self.backend.begin(TransactionMode::Immediate).await?;
+            transaction.purge_sync_note(&note_id).await?;
+            transaction.commit().await?;
         }
         let mut stored = StoredObject {
             object_key: request.object_key,

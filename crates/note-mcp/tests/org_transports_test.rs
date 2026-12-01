@@ -701,10 +701,103 @@ async fn call_modern(router: &Router, id: u64, name: &str, arguments: Value) -> 
 }
 
 #[tokio::test]
+async fn virtual_directory_tools_scope_notes_and_reject_stale_placements() {
+    let bundle = Bundle::new("note-directory-tools").await;
+    let router = note_mcp::mcp_router(bundle.note, bundle.org);
+    let parent = call_modern(
+        &router,
+        1,
+        "create_directory",
+        json!({"name": "Research", "description": "**Working notes**"}),
+    )
+    .await;
+    assert_success(&parent, "create parent");
+    let parent_id = &tool_content(&parent)["id"];
+
+    let folder = call_modern(
+        &router,
+        2,
+        "create_directory",
+        json!({"name": "Notes", "parent_id": parent_id}),
+    )
+    .await;
+    assert_success(&folder, "create child");
+    let folder_id = &tool_content(&folder)["id"];
+    let note = call_modern(
+        &router,
+        3,
+        "save_note",
+        json!({"title": "Research summary", "content": "Summary body", "directory_id": folder_id}),
+    )
+    .await;
+    assert_success(&note, "save in child");
+    let note_id = &tool_content(&note)["id"];
+    assert_eq!(tool_content(&note)["placement_revision"], 1);
+
+    let overview = call_modern(&router, 4, "get_directory", json!({"id": folder_id})).await;
+    assert_success(&overview, "get child directory");
+    let overview = tool_content(&overview);
+    let root_id = &overview["root_directory_id"];
+    assert_eq!(&overview["notes"][0]["id"], note_id);
+    assert!(overview["notes"][0].get("content").is_none());
+    assert!(overview["breadcrumbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|crumb| &crumb["id"] == parent_id));
+
+    for (message, recursive, expected) in [(5, false, 0), (6, true, 1)] {
+        let count = call_modern(
+            &router,
+            message,
+            "count_notes",
+            json!({"scope": "directory", "directory_id": parent_id, "recursive": recursive}),
+        )
+        .await;
+        assert_success(&count, "count notes in scope");
+        assert_eq!(tool_content(&count)["total"], expected);
+    }
+
+    let search = call_modern(
+        &router,
+        7,
+        "semantic_search",
+        json!({"query": "Research summary", "limit": 1, "scope": "directory", "directory_id": parent_id, "recursive": true}),
+    )
+    .await;
+    assert_success(&search, "search descendants");
+    assert_eq!(&tool_content(&search)["results"][0]["id"], note_id);
+
+    let moved = call_modern(
+        &router,
+        8,
+        "move_notes",
+        json!({"directory_id": root_id, "entries": [{"note_id": note_id, "expected_placement_revision": 1}]}),
+    )
+    .await;
+    assert_success(&moved, "unfile note");
+    assert_eq!(tool_content(&moved)["entries"][0]["placement_revision"], 2);
+    let stale = call_modern(
+        &router,
+        9,
+        "move_notes",
+        json!({"directory_id": folder_id, "entries": [{"note_id": note_id, "expected_placement_revision": 0}]}),
+    )
+    .await;
+    let data = &stale["error"]["data"];
+    assert_eq!(data["code"], "stale_placement_revision", "{stale}");
+    assert_eq!(&data["details"]["note_id"], note_id);
+    assert_eq!(data["details"]["current_placement_revision"], 2);
+}
+
+#[tokio::test]
 async fn modern_http_supports_discovery_and_cacheable_tool_lists_without_initialize() {
     let bundle = Bundle::new("modern-discovery").await;
     let router = note_mcp::mcp_router(bundle.note, bundle.org);
-    for (path, expected_tools) in [("/mcp", 12), ("/org/mcp", 40)] {
+    for (path, expected_tools) in [
+        ("/mcp", note_mcp::org::NOTE_TOOL_NAMES.len()),
+        ("/org/mcp", note_mcp::org::ORG_TOOL_NAMES.len()),
+    ] {
         let (status, headers, discover) = post_modern(
             &router,
             path,

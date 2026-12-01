@@ -225,6 +225,44 @@ async fn import_race_deletes_only_the_skipped_notes_objects_after_commit() {
 }
 
 #[tokio::test]
+async fn v3_import_rolls_back_if_a_preflight_skipped_note_is_purged() {
+    let (ctx, _backend, attachments, events, _dir) = controlled_import_context().await;
+    let note = save_note(
+        &ctx,
+        SaveNoteInput {
+            title: "Existing".into(),
+            content: "Local copy".into(),
+            labels: vec![],
+            attachments: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    attachments.purge_note_on_next_put(&note.id);
+    let backup = serde_json::json!({
+        "version": 3, "directories": [], "note_placements": [], "label_keys": [],
+        "notes": [
+            {"id": note.id, "title":"A", "content":"Skipped initially", "attachments":[],
+             "created_at":1, "updated_at":1, "labels":[]},
+            {"id":"new", "title":"B", "content":"New", "attachments":[
+                {"id":"b", "path":"b.bin", "mime":"application/octet-stream", "content_base64":"AP8="}
+             ], "created_at":1, "updated_at":1, "labels":[]}
+        ]
+    });
+    let error = import_json(&ctx, &backup.to_string()).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("removed while preparing the backup import"));
+    assert!(list_all_notes(&ctx).await.unwrap().is_empty());
+    let events = events.lock().unwrap();
+    let temporary_object = events
+        .iter()
+        .find_map(|event| event.strip_prefix("put_object:"))
+        .unwrap();
+    assert!(!attachments.has_object(temporary_object));
+}
+
+#[tokio::test]
 async fn raced_skip_cleanup_failure_is_a_safe_orphan_not_an_import_failure() {
     let (ctx, _backend, attachments, events, _dir) = controlled_import_context().await;
     attachments.race_note_on_next_put("race-note");
@@ -379,7 +417,7 @@ async fn export_import_roundtrips_notes_and_label_keys() {
         .unwrap();
 
     let data = export_data(&source).await.unwrap();
-    assert_eq!(data.version, 2);
+    assert_eq!(data.version, 3);
     assert_eq!(data.notes.len(), 2);
     let deleted_export = data
         .notes
@@ -558,11 +596,11 @@ async fn imports_version_one_text_attachments() {
 #[tokio::test]
 async fn rejects_unsupported_export_versions() {
     let (ctx, _backend, _dir) = test_context().await;
-    let error = import_json(&ctx, r#"{"version":3,"label_keys":[],"notes":[]}"#)
+    let error = import_json(&ctx, r#"{"version":4,"label_keys":[],"notes":[]}"#)
         .await
         .unwrap_err();
 
-    assert_eq!(error.to_string(), "unsupported export version: 3");
+    assert_eq!(error.to_string(), "unsupported export version: 4");
 }
 
 #[tokio::test]

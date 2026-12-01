@@ -182,7 +182,7 @@ async fn controlled_context(
         Context::with_embedding_job_notifier(
             backend,
             Arc::new(StubEmbedder),
-            note_embedding::EmbeddingBackendInfo::local_bge_m3(),
+            note_embedding::EmbeddingBackendInfo::stub(),
             Arc::new(EventNotifier::new(events.clone())),
             attachments.clone(),
         )
@@ -219,7 +219,7 @@ async fn controlled_failure_context() -> (
     let ctx = Context::with_embedding_job_notifier(
         backend,
         Arc::new(StubEmbedder),
-        note_embedding::EmbeddingBackendInfo::local_bge_m3(),
+        note_embedding::EmbeddingBackendInfo::stub(),
         Arc::new(EventNotifier::new(events.clone())),
         attachments.clone(),
     );
@@ -2533,7 +2533,7 @@ async fn embedding_worker_populates_dense_recall_table_from_queue() {
 
     assert_eq!(drain_embedding_jobs(&ctx, 10).await.unwrap(), 1);
 
-    let dense = ctx.embedder.embed("Some content").await.unwrap();
+    let dense = ctx.embedder().unwrap().embed("Some content").await.unwrap();
     let session = backend.session().await.unwrap();
     assert!(session.chunk_embedding_exists(&note.id, 0).await.unwrap());
     assert!(session

@@ -4,7 +4,7 @@
 
 Native Rust 2021 crates live under `crates/`. `note-core` contains pure logic; `note-storage` and `note-embedding` own database and inference boundaries; `note-pipelines` composes workflows; and `note-mcp` plus `note-server` expose transports. Keep `note-core` free of sibling dependencies, compose core and effects in `note-pipelines`, and call pipelines from transports. Never put I/O or transport logic in the core.
 
-`crates/note-frontend/` is a separate Yew/Wasm project, excluded from the root workspace. Pages and components live in `src/pages/` and `src/components/`; CSS and `index.html` sit at the crate root. Integration tests, where present, live in each crate's `tests/` directory. Architecture documents are under `docs/`, and `models/` is reserved for local ONNX assets.
+`crates/note-frontend/` is a separate Yew/Wasm project, excluded from the root workspace. Pages and components live in `src/pages/` and `src/components/`; CSS and `index.html` sit at the crate root. Integration tests, where present, live in each crate's `tests/` directory. Architecture documents are under `docs/`, and `models/` holds ignored developer assets.
 
 ## Build, Test, and Development Commands
 
@@ -30,4 +30,4 @@ History follows Conventional Commits with imperative summaries, such as `feat(se
 
 ## Security & Local Configuration
 
-Do not commit databases, `dev-data/`, untracked build output, or ONNX models; tracked vendored assets are exempt. Optional `NOTE_DB_PATH`, `NOTE_ATTACHMENTS_DIR`, and `NOTE_MODEL_PATH` values configure local runtime assets. The Trunk server binds to `0.0.0.0`; use it only on a trusted network.
+Do not commit databases, `dev-data/`, untracked build output, or ONNX models; tracked vendored assets are exempt. Optional `NOTE_DB_PATH` and `NOTE_ATTACHMENTS_DIR` values configure local runtime assets. The Trunk server binds to `0.0.0.0`; use it only on a trusted network.

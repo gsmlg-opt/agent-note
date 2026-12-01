@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::preflight::{
     incompatible_database, preflight, unsupported_schema, Preflight, APPLICATION_ID,
     OLDEST_SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION, SCHEMA_V3_VERSION, SCHEMA_V4_VERSION,
-    SCHEMA_V5_VERSION, SCHEMA_V7_VERSION, SCHEMA_VERSION,
+    SCHEMA_V5_VERSION, SCHEMA_V7_VERSION, SCHEMA_V8_VERSION, SCHEMA_VERSION,
 };
 
 const SCHEMA: &str = include_str!("../schema.sql");
@@ -110,6 +110,7 @@ impl TursoSession {
                     | SCHEMA_V5_VERSION
                     | PREVIOUS_SCHEMA_VERSION
                     | SCHEMA_V7_VERSION
+                    | SCHEMA_V8_VERSION
                     | SCHEMA_VERSION
             ) {
                 return Err(unsupported_schema(version));
@@ -175,7 +176,8 @@ impl TursoSession {
         migration_5_to_6: &str,
         migration_6_to_7: &str,
     ) -> StorageResult<()> {
-        match self.opened_state(path).await? {
+        let state = self.opened_state(path).await?;
+        match state {
             OpenedState::Empty => {
                 self.connection
                     .execute_batch(SCHEMA)
@@ -185,7 +187,6 @@ impl TursoSession {
                     .execute("PRAGMA application_id = 1095651156", ())
                     .await
                     .map_err(|error| map_turso_error("mark agent-note database", error))?;
-                set_user_version(&self.connection, SCHEMA_VERSION).await?;
             }
             OpenedState::Existing {
                 version: OLDEST_SCHEMA_VERSION,
@@ -220,7 +221,6 @@ impl TursoSession {
                     .map_err(|error| {
                         map_turso_error("migrate database schema from v6 to v7", error)
                     })?;
-                set_user_version(&self.connection, SCHEMA_VERSION).await?;
             }
             OpenedState::Existing {
                 version: SCHEMA_V3_VERSION,
@@ -249,7 +249,6 @@ impl TursoSession {
                     .map_err(|error| {
                         map_turso_error("migrate database schema from v6 to v7", error)
                     })?;
-                set_user_version(&self.connection, SCHEMA_VERSION).await?;
             }
             OpenedState::Existing {
                 version: SCHEMA_V4_VERSION,
@@ -272,7 +271,6 @@ impl TursoSession {
                     .map_err(|error| {
                         map_turso_error("migrate database schema from v6 to v7", error)
                     })?;
-                set_user_version(&self.connection, SCHEMA_VERSION).await?;
             }
             OpenedState::Existing {
                 version: SCHEMA_V5_VERSION,
@@ -289,7 +287,6 @@ impl TursoSession {
                     .map_err(|error| {
                         map_turso_error("migrate database schema from v6 to v7", error)
                     })?;
-                set_user_version(&self.connection, SCHEMA_VERSION).await?;
             }
             OpenedState::Existing {
                 version: PREVIOUS_SCHEMA_VERSION,
@@ -300,13 +297,9 @@ impl TursoSession {
                     .map_err(|error| {
                         map_turso_error("migrate database schema from v6 to v7", error)
                     })?;
-                set_user_version(&self.connection, SCHEMA_VERSION).await?;
             }
             OpenedState::Existing {
-                version: SCHEMA_V7_VERSION,
-            } => {}
-            OpenedState::Existing {
-                version: SCHEMA_VERSION,
+                version: SCHEMA_V7_VERSION | SCHEMA_V8_VERSION | SCHEMA_VERSION,
             } => {}
             OpenedState::Existing { version } => return Err(unsupported_schema(version)),
         }
@@ -315,6 +308,19 @@ impl TursoSession {
             .execute_batch(include_str!("../migrations/0007_to_0008_sync.sql"))
             .await
             .map_err(|error| map_turso_error("migrate database schema from v7 to v8", error))?;
+
+        if state
+            != (OpenedState::Existing {
+                version: SCHEMA_VERSION,
+            })
+        {
+            self.connection
+                .execute_batch(include_str!(
+                    "../migrations/0008_to_0009_note_directories.sql"
+                ))
+                .await
+                .map_err(|error| map_turso_error("migrate database schema from v8 to v9", error))?;
+        }
         set_user_version(&self.connection, SCHEMA_VERSION).await?;
 
         self.connection

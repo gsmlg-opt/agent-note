@@ -1,12 +1,11 @@
 # agent-note
 
-Hybrid-search notes app with local inference by default. See `docs/design.md` for the full design.
+Notes app with title search and optional semantic retrieval through an OpenAI-compatible embedding API. See `docs/design.md` for the full design.
 
 A Rust workspace: `note-core` (pure types/validation/RRF fusion), `note-storage` (backend-neutral
 repository contracts), `note-storage-turso` (embedded Rust Turso Database adapter with title FTS
 and exact dense retrieval), `note-storage-pg` (external PostgreSQL adapter with title FTS and exact
-pgvector retrieval), `note-embedding` (BGE-M3 via local ONNX or a self-hosted OpenAI-compatible
-service, with a deterministic stub for offline dev), `note-org` (pure Org source projection/editing,
+pgvector retrieval), `note-embedding` (OpenAI-compatible HTTP embedding adapter), `note-org` (pure Org source projection/editing,
 workflow policy, dependency validation, and readiness), `note-pipelines` (save/search workflows),
 `note-mcp` (MCP Streamable HTTP), `note-server` (Axum REST + `/mcp` + `/org/mcp`), and
 `note-frontend` (Yew/Wasm UI built with the
@@ -35,7 +34,7 @@ note-core        pure: Note/Label/LabelKey types, input validation, RRF rank-fus
    ├── note-storage-turso
    │                    Rust Turso Database: notes + labels, title FTS/BM25 + exact dense cosine
    ├── note-storage-pg  PostgreSQL: notes + labels, title FTS/GIN + exact pgvector cosine
-   ├── note-embedding   Embedder trait → StubEmbedder | local ONNX | OpenAI-compatible BGE-M3
+   ├── note-embedding   Embedder trait → OpenAI-compatible HTTP adapter
    ▲
 note-pipelines   Context + workflows that compose core/storage/embedding:
                    • save_note   — validate → atomically persist note/chunks/jobs/labels → return Note
@@ -113,20 +112,17 @@ See `docs/design.md` for the full contracts and `docs/superpowers/` for the spec
      `/usr/local/opt/rustup/bin` (Apple Silicon: `/opt/homebrew/opt/rustup/bin`) ahead of the
      Homebrew `rust` formula on your `PATH`, otherwise `cargo` resolves to a single-target rust
      that can't build wasm and `trunk build` fails.
-2. (Optional, for real local embeddings) Download the BGE-M3 int8-quantized ONNX model:
-   ```
-   hf download gpahal/bge-m3-onnx-int8 --local-dir ./models/bge-m3-int8.onnx
-   ```
-   The whole app runs without it using a deterministic stub embedder. To use the real model, edit
-   the generated `dev-data/config.toml` so its embedding table is:
+2. To enable semantic search, set `NOTE_EMBEDDING_BASE_URL` or add the following settings
+   to your config file. An installation without an embedding API supports title search.
+
    ```toml
    [embedding]
-   engine = "local"
-   model_path = "../models/bge-m3-int8.onnx/model_quantized.onnx"
+   base_url = "http://embedding.internal:8000"
+   model = "bge-m3"
    ```
-   `NOTE_MODEL_PATH` is the fallback when `model_path` is omitted. Embedding inference uses all
-   detected physical CPU cores by default; set `NOTE_EMBEDDING_THREADS` to a positive integer to
-   override it, or explicitly set it to `auto` to retain the default.
+
+   Update older configs by removing `embedding.model_path` and changing
+   `embedding.engine = "local"` to `"openai"` when enabling semantic search.
 
 ## Build & test
 
@@ -404,12 +400,12 @@ are:
   (`NOTE_DB_PATH`, default `notes.db`); for `pg`, `url` (`DATABASE_URL`) and
   `max_connections` (`NOTE_DB_MAX_CONNECTIONS`, default `10`). The embedded adapter is Rust Turso
   Database.
-- `[embedding]`: `engine` (`NOTE_EMBEDDING_ENGINE`, default `local`); for `local`, optional
-  `model_path` (`NOTE_MODEL_PATH`). No model path selects the deterministic stub; a path selects
-  local BGE-M3 ONNX inference. For `openai`, `base_url` (`NOTE_EMBEDDING_BASE_URL`), `model`
-  (`NOTE_EMBEDDING_MODEL`, default `bge-m3`), optional `api_key_env`
-  (`NOTE_EMBEDDING_API_KEY_ENV`), `timeout_secs` (`NOTE_EMBEDDING_TIMEOUT_SECS`, default `30`), and
-  `max_retries` (`NOTE_EMBEDDING_MAX_RETRIES`, default `3`).
+- `[embedding]` is optional. Set `base_url` (`NOTE_EMBEDDING_BASE_URL`) to enable
+  OpenAI-compatible embeddings for semantic search. The adapter accepts `model` (`NOTE_EMBEDDING_MODEL`,
+  default `bge-m3`), optional `api_key_env` (`NOTE_EMBEDDING_API_KEY_ENV`), `timeout_secs`
+  (`NOTE_EMBEDDING_TIMEOUT_SECS`, default `30`), and `max_retries`
+  (`NOTE_EMBEDDING_MAX_RETRIES`, default `3`). Existing `engine = "openai"` and
+  `NOTE_EMBEDDING_ENGINE=openai` settings are accepted.
 - `[attachments]`: `engine` (`NOTE_ATTACHMENTS_ENGINE`, default `filesystem`); for `filesystem`,
   `path` (`NOTE_ATTACHMENTS_DIR`, default `attachments`). For `s3`, `bucket`
   (`NOTE_S3_BUCKET`), `prefix` (`NOTE_S3_PREFIX`, default empty), optional `region`
@@ -424,7 +420,9 @@ an OR union. Synchronization includes full Markdown, title, typed labels,
 attachments, trash/restore and permanent deletion. Initial merge uses note UUIDs;
 the latest complete version wins. Removing a matching label sends a final
 snapshot and preserves both copies as independent notes. Pausing keeps capturing
-changes for later delivery.
+changes for later delivery. Directories and note placement are local to each Agent Note
+instance. A new note received through sync starts in **Unfiled**. Updates and restores keep the
+receiving instance's placement, and a permanent delete removes it.
 
 In **System → GaoNote sync**, choose **Add connection**, select a connection
 method, and enter the GaoNote WebSocket address for the desired environment. The
@@ -583,19 +581,16 @@ Changing to this profile changes the fingerprint to `embeddinggemma-2:768` (or t
 qualified model name with `:768`) and rebuilds all chunk embeddings through the existing durable
 queue. Back up the database before switching; semantic results are incomplete until regeneration
 finishes. PostgreSQL's forward migration removes the old column's fixed dimension restriction;
-the storage adapter validates vectors against the stored fingerprint. BGE-M3 and the local
-stub remain 1,024-dimensional.
+the storage adapter validates vectors against the stored fingerprint. BGE-M3 remains
+1,024-dimensional.
 
-The local engine without `model_path` uses the deterministic stub and reports fingerprint
-`stub:1024`. A local engine with `model_path` and an OpenAI-compatible engine using model `bge-m3`
-share the real vector-space fingerprint `bge-m3:1024`. Reconciliation has three states. A missing
-stored fingerprint, including in a legacy database, adopts a 1,024-dimensional profile without
-deleting existing vectors or jobs; selecting the 768-dimensional profile rebuilds legacy vectors. An equal stored fingerprint leaves them unchanged. A present
-but different fingerprint—including switching from the stub to BGE-M3—atomically deletes old
-vectors, replaces existing embedding jobs, and queues one pending job for every active body chunk
-before the scheduler starts. Import and export still load the mandatory configuration and storage
-adapters, but use the deterministic stub internally and never contact the configured embedding
-service; import queues missing chunks for later processing by a normal server run.
+The external `bge-m3` model keeps the fingerprint `bge-m3:1024`. With no stored fingerprint,
+a 1,024-dimensional profile adopts existing vectors and jobs, while the 768-dimensional profile
+rebuilds legacy vectors. An equal fingerprint preserves vectors and jobs. A different fingerprint
+atomically replaces them with one pending job for every active body chunk before the scheduler
+starts. With embedding disabled, title search remains available and queued jobs stay pending.
+The server preserves existing vectors and the stored fingerprint until the next run with embedding
+enabled. Offline import and export can run without an embedding API.
 
 A blank retrieval query returns no results before embedding or storage access. Normal note saves
 reject blank content; if an import contains blank note content, it produces no chunks or embedding
@@ -756,14 +751,52 @@ stale payload. The bundled editor preserves its local draft and provides an expl
 reapply action. Note and Trash delete dialogs remain open on conflict and require a reload before
 retrying.
 
+### Virtual directories
+
+The Notes page opens in **All notes** and lists top-level folders in the sidebar.
+**Unfiled** shows the notes assigned to the root. Open a directory to browse its description,
+child directories, and direct notes. Enable **Include subdirectories** to search across its descendants. You can combine directory scope with label filters.
+
+Each Markdown note has one directory. Create a note from a directory to place it there, or move
+notes from the Notes table, Trash, or note detail. An empty directory can be deleted after its
+children and all active and trashed notes have been moved. Directory and placement revisions
+guard structural edits independently of the note's content revision.
+
+REST clients can browse and edit directories through `/api/directories` and move up to 100 notes
+atomically through `POST /api/notes/move`. List, count, and search accept `scope=all`,
+`scope=unfiled`, or `scope=directory` with a `directory_id` and optional `recursive` flag.
+The directory list provides the root ID. Use the placement revision returned by the current
+read when moving a note. Reload and confirm the change again if the service reports a conflict.
+
+### Native note backups
+
+**System → Backup** downloads a gzip archive containing `notes.json`. The CLI exports the same
+version 3 JSON through `note-server --export` and imports it through `note-server --import` on
+standard input. Version 3 preserves empty directories, descriptions, note placement, and trashed
+notes. Versions 1 and 2 remain importable and their new notes start in Unfiled.
+
+Import skips existing note IDs and keeps their local placements. Directory ID and sibling-name
+conflicts reject the entire import. New directories and explicit placements start at revision 1.
+After restoring to a fresh instance, reload revisions before editing. The native note backup
+covers Markdown notes and their attachments. Use a database backup for instance-wide recovery.
+
 ## MCP
 
-Agent Note supports stateless MCP 2026-07-28 over Streamable HTTP only. `/mcp` exposes exactly these
-twelve Markdown-note tools: `bulk_update_note_labels`, `save_note`, `get_note`, `read_note_lines`,
-`patch_note`, `replace_note`, `delete_note`, `list_notes`, `semantic_search`,
-`put_note_attachment`, `get_note_attachment_content`, and `delete_note_attachment`. `/org/mcp`
-exposes the separate forty Org tools; a tool is unavailable on the other endpoint. Explicit label-key
-catalog management remains REST/UI-only.
+Agent Note supports stateless MCP 2026-07-28 over Streamable HTTP only. `/mcp` exposes 19
+Markdown-note tools.
+
+```text
+bulk_update_note_labels    save_note                   get_note
+read_note_lines            patch_note                  replace_note
+delete_note                list_notes                  count_notes
+semantic_search            put_note_attachment         get_note_attachment_content
+delete_note_attachment     list_directories            get_directory
+create_directory           patch_directory             delete_directory
+move_notes
+```
+
+`/org/mcp` exposes the separate forty Org tools. Explicit label-key catalog management is
+available through REST and the UI.
 
 For well-formed MCP requests, application errors such as unavailable tool names are JSON-RPC
 errors carried in HTTP 200 responses; clients must inspect the `error` field. Missing required

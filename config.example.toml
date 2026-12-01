@@ -29,35 +29,25 @@ path = "notes.db"
 # max_connections default: 10; it must be greater than zero.
 
 [embedding]
-# Embedding engine: "local" or "openai".
-# Environment fallback: NOTE_EMBEDDING_ENGINE. Default: "local".
-engine = "local"
-
-# Optional BGE-M3 ONNX model path for the local engine.
-# Environment fallback: NOTE_MODEL_PATH.
-# Omit it to use the deterministic development stub.
-# model_path = "models/bge-m3.onnx"
-
-# OpenAI-compatible embedding options. To use them, comment engine = "local",
-# uncomment these lines, and set engine = "openai".
+# Configure an external OpenAI-compatible API to enable semantic search.
+# Set base_url here or through NOTE_EMBEDDING_BASE_URL.
+# Omit base_url to use title search without embedding.
 # engine = "openai"
 # base_url = "http://embedding.internal:8000"
 # model = "bge-m3"
-# EmbeddingGemma 2 text retrieval: model = "embeddinggemma-2" (768 components).
-# Requires a service with google/embeddinggemma-2 support. The adapter supplies
-# document/query prompts; do not also configure the service to add them.
+# EmbeddingGemma 2 uses model = "embeddinggemma-2" (768 components).
+# The adapter supplies document and query prompts for this model.
 # api_key_env = "EMBEDDING_API_KEY"
 # timeout_secs = 30
 # max_retries = 3
 #
-# base_url environment fallback: NOTE_EMBEDDING_BASE_URL. Required for "openai".
-# model environment fallback: NOTE_EMBEDDING_MODEL. Default: "bge-m3".
-# api_key_env environment fallback: NOTE_EMBEDDING_API_KEY_ENV. Optional; this
-# names the environment variable containing the token, never the token itself.
-# timeout_secs environment fallback: NOTE_EMBEDDING_TIMEOUT_SECS. Default: 30;
-# it must be greater than zero.
-# max_retries environment fallback: NOTE_EMBEDDING_MAX_RETRIES. Default: 3;
-# valid range: 0 through 10.
+# engine environment fallback: NOTE_EMBEDDING_ENGINE. Defaults to "openai".
+# model environment fallback: NOTE_EMBEDDING_MODEL. Defaults to "bge-m3".
+# api_key_env environment fallback: NOTE_EMBEDDING_API_KEY_ENV. Optional.
+# Put the token in the named environment variable.
+# timeout_secs environment fallback: NOTE_EMBEDDING_TIMEOUT_SECS. Defaults to 30.
+# max_retries environment fallback: NOTE_EMBEDDING_MAX_RETRIES. Defaults to 3.
+# Use a positive timeout and 0 through 10 retries.
 
 [attachments]
 # Attachment engine: "filesystem" or "s3".

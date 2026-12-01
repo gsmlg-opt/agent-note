@@ -5,7 +5,7 @@ use std::path::Path;
 use std::str::FromStr as _;
 
 const APPLICATION_ID: u32 = 0x414E4F54;
-const SCHEMA_VERSION: u32 = 8;
+const SCHEMA_VERSION: u32 = 9;
 
 fn normalize_schema_sql(sql: &str) -> String {
     sql.split_whitespace()
@@ -389,6 +389,35 @@ async fn fresh_database_is_marked_and_reopens() {
     drop(TursoStorage::open(&path).await.unwrap());
     database_header(&path);
     TursoStorage::open(&path).await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_database_creates_system_directory_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("directories.db");
+    drop(TursoStorage::open(&path).await.unwrap());
+    let database = turso::Builder::new_local(path.to_str().unwrap())
+        .experimental_index_method(true)
+        .build()
+        .await
+        .unwrap();
+    let connection = database.connect().unwrap();
+    let mut rows = connection
+        .query(
+            "SELECT id, parent_id, name, revision FROM note_directories",
+            (),
+        )
+        .await
+        .expect("system directory root table");
+    let root = rows.next().await.unwrap().unwrap();
+    assert_eq!(
+        root.get::<String>(0).unwrap(),
+        "00000000-0000-0000-0000-000000000000"
+    );
+    assert_eq!(root.get::<Option<String>>(1).unwrap(), None);
+    assert_eq!(root.get::<String>(2).unwrap(), "Unfiled");
+    assert_eq!(root.get::<i64>(3).unwrap(), 1);
+    assert!(rows.next().await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1287,6 +1316,73 @@ async fn schema_v7_migration_preserves_notes_labels_settings_attachments_and_syn
             .await
             .unwrap(),
         Some(serde_json::json!({"clock":8}))
+    );
+    database_header(&path);
+}
+
+#[tokio::test]
+async fn schema_v8_migration_leaves_existing_notes_implicitly_in_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schema-v8.db");
+    {
+        let database = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_index_method(true)
+            .build()
+            .await
+            .unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute_batch(include_str!("../schema.sql"))
+            .await
+            .unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO notes (id, title, content, created_at, updated_at, note_revision, deleted_at)
+                 VALUES ('old-active', 'Active', 'Before migration', 10, 12, 3, NULL),
+                        ('old-deleted', 'Deleted', 'Before migration', 20, 25, 7, 25);
+                 PRAGMA application_id = 1095651156;
+                 PRAGMA user_version = 8;",
+            )
+            .await
+            .unwrap();
+        connection.cacheflush().unwrap();
+        let mut rows = connection
+            .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+            .await
+            .unwrap();
+        while rows.next().await.unwrap().is_some() {}
+    }
+
+    let storage = TursoStorage::open(&path).await.unwrap();
+    let session = storage.connect().await.unwrap();
+    let root = note_core::ROOT_DIRECTORY_ID;
+    let ids = ["old-active".to_owned(), "old-deleted".to_owned()];
+    assert_eq!(session.directory_note_counts(root).await.unwrap(), (1, 1));
+    assert_eq!(
+        session.directory_note_ids(&[root.into()]).await.unwrap(),
+        ["old-active"]
+    );
+    assert!(session.note_locations(&ids).await.unwrap().is_empty());
+    let note = session.get_note("old-active").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            note.content.as_str(),
+            note.created_at,
+            note.updated_at,
+            note.revision
+        ),
+        ("Before migration", 10, 12, 3)
+    );
+    let note = session.get_sync_note("old-deleted").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            note.content.as_str(),
+            note.created_at,
+            note.updated_at,
+            note.revision,
+            note.deleted_at
+        ),
+        ("Before migration", 20, 25, 7, Some(25))
     );
     database_header(&path);
 }

@@ -6,8 +6,10 @@
 use std::{borrow::Cow, sync::Arc};
 
 use note_pipelines::{
-    normalized_list_limit, normalized_list_offset, org::OrgContext, AttachmentMutationError,
-    BulkUpdateNoteLabelsValidationError, Context,
+    count_notes_scoped, create_directory, delete_directory, get_directory, list_directories,
+    move_notes, normalized_list_limit, normalized_list_offset, org::OrgContext, patch_directory,
+    AttachmentMutationError, BulkUpdateNoteLabelsValidationError, Context, CreateDirectoryInput,
+    DirectoryError, DirectoryOverviewOptions, MoveNoteEntry, PatchDirectoryInput,
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Json, wrapper::Parameters},
@@ -17,11 +19,18 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::directories::{
+    directory_error_data, CountNotesRequest, CountNotesResponse, CreateDirectoryRequest,
+    DeleteDirectoryRequest, DeleteDirectoryResponse, DirectoryBreadcrumbSchema, DirectorySchema,
+    DirectoryScopeRequest, GetDirectoryRequest, GetDirectoryResponse, ListDirectoriesRequest,
+    ListDirectoriesResponse, MoveNoteResponseEntry, MoveNotesRequest, MoveNotesResponse,
+    NoteLocationSchema, PatchDirectoryRequest,
+};
 use crate::tools::{
     bulk_update_note_labels_tool, delete_note_attachment_tool, delete_note_tool,
-    get_note_attachment_content_tool, get_note_tool, list_notes_tool, patch_note_tool,
-    put_note_attachment_tool, read_note_lines_tool, replace_note_tool, save_note_tool,
-    semantic_search_tool, AttachmentContentData, AttachmentMetadataData,
+    get_note_attachment_content_tool, get_note_tool, list_notes_tool_scoped, patch_note_tool,
+    put_note_attachment_tool, read_note_lines_tool, replace_note_tool, save_note_tool_in_directory,
+    semantic_search_tool_scoped, AttachmentContentData, AttachmentMetadataData,
     BulkUpdateNoteLabelsToolInput, BulkUpdateNoteLabelsToolOutput,
     GetNoteAttachmentContentToolInput, LabelData, NoteDetailData, NoteLine, NoteLinesData,
     NoteMutationData, NoteSummaryData, PatchNoteToolInput, PutNoteAttachmentToolInput,
@@ -40,6 +49,8 @@ pub struct SaveNoteRequest {
     /// selector-reserved characters `&`, `=`, `!`, `<`, `>`, `^`, `$`, or `~`.
     #[serde(default)]
     pub labels: Vec<(String, String)>,
+    /// Omit to create an unfiled note.
+    pub directory_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -49,6 +60,8 @@ pub struct SaveNoteResponse {
     pub id: String,
     /// Initial revision for subsequent writes.
     pub revision: i64,
+    #[serde(flatten)]
+    pub location: NoteLocationSchema,
 }
 
 impl From<SaveNoteRequest> for SaveNoteToolInput {
@@ -66,6 +79,7 @@ impl From<SaveNoteToolOutput> for SaveNoteResponse {
         Self {
             id: output.id,
             revision: output.revision,
+            location: output.location.into(),
         }
     }
 }
@@ -186,6 +200,8 @@ pub struct NoteSummaryResponse {
     pub updated_at: i64,
     /// Optimistic concurrency revision for subsequent writes.
     pub revision: i64,
+    #[serde(flatten)]
+    pub location: NoteLocationSchema,
 }
 
 impl From<NoteSummaryData> for NoteSummaryResponse {
@@ -197,6 +213,7 @@ impl From<NoteSummaryData> for NoteSummaryResponse {
             created_at: note.created_at,
             updated_at: note.updated_at,
             revision: note.revision,
+            location: note.location.into(),
         }
     }
 }
@@ -220,6 +237,9 @@ pub struct NoteDetailResponse {
     pub updated_at: i64,
     /// Optimistic concurrency revision for subsequent writes.
     pub revision: i64,
+    #[serde(flatten)]
+    pub location: NoteLocationSchema,
+    pub breadcrumbs: Vec<DirectoryBreadcrumbSchema>,
 }
 
 impl From<NoteDetailData> for NoteDetailResponse {
@@ -233,6 +253,8 @@ impl From<NoteDetailData> for NoteDetailResponse {
             created_at: note.created_at,
             updated_at: note.updated_at,
             revision: note.revision,
+            location: note.location.into(),
+            breadcrumbs: note.breadcrumbs.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -495,6 +517,8 @@ pub struct ListNotesRequest {
     /// preserves legacy selector meanings while reserved characters, empty values, and whitespace round-trip.
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(flatten)]
+    pub directory_scope: DirectoryScopeRequest,
 }
 
 fn normalized_list_notes_request(request: ListNotesRequest) -> (i64, i64, Option<String>) {
@@ -525,6 +549,8 @@ pub struct SemanticSearchRequest {
     /// preserves legacy selector meanings while reserved characters, empty values, and whitespace round-trip.
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(flatten)]
+    pub directory_scope: DirectoryScopeRequest,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -544,6 +570,8 @@ pub struct SemanticSearchHit {
     pub created_at: i64,
     /// Unix timestamp when the note was last updated.
     pub updated_at: i64,
+    #[serde(flatten)]
+    pub location: NoteLocationSchema,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -573,6 +601,7 @@ impl From<SemanticSearchToolResult> for SemanticSearchHit {
             labels: result.labels.into_iter().map(Into::into).collect(),
             created_at: result.created_at,
             updated_at: result.updated_at,
+            location: result.location.into(),
         }
     }
 }
@@ -768,7 +797,7 @@ impl NoteMcpServer {
             org_ctx,
             tool_router: crate::org::checked_tool_router(Self::tool_router())
                 .expect("static MCP tool names are unique"),
-            instructions: "Agent Note and Org orchestration server. For note mutations, read get_note.revision first; use patch_note for partial changes and replace_note only when supplying every writable field. On revision conflict, re-read and recompute the mutation. Org actor_id values are caller-asserted audit metadata only; they are not authenticated identities.",
+            instructions: "Agent Note and Org orchestration server. For note content changes, use get_note.revision. To move notes between instance-local directories, use get_note.placement_revision. On revision conflict, re-read and recompute the mutation. Org actor_id values are caller-asserted audit metadata only; they are not authenticated identities.",
         }
     }
 
@@ -777,7 +806,7 @@ impl NoteMcpServer {
             ctx,
             org_ctx,
             tool_router: Self::tool_router(),
-            instructions: "Agent Note Markdown-note tools. Read get_note.revision before mutations; use patch_note for partial changes and replace_note only when supplying every writable field. On revision conflict, re-read and recompute the mutation.",
+            instructions: "Agent Note Markdown-note tools. Use get_note.revision for content changes. Use patch_note for partial changes and replace_note when supplying every writable field. To move notes between instance-local directories, use get_note.placement_revision. On revision conflict, re-read and recompute the mutation.",
         }
     }
 
@@ -817,13 +846,15 @@ impl NoteMcpServer {
 
     #[tool(
         name = "save_note",
-        description = "Save a note with a title, Markdown content, and optional labels."
+        description = "Save a note with a title, Markdown content, optional labels, and an optional directory ID."
     )]
     pub async fn save_note(
         &self,
         params: Parameters<SaveNoteRequest>,
     ) -> Result<Json<SaveNoteResponse>, ErrorData> {
-        let output = save_note_tool(&self.ctx, params.0.into())
+        let mut request = params.0;
+        let directory_id = request.directory_id.take();
+        let output = save_note_tool_in_directory(&self.ctx, request.into(), directory_id)
             .await
             .map_err(to_error_data)?;
         Ok(Json(output.into()))
@@ -831,7 +862,7 @@ impl NoteMcpServer {
 
     #[tool(
         name = "get_note",
-        description = "Fetch note content, labels, timestamps, and attachment metadata by note id."
+        description = "Fetch note content, labels, timestamps, attachment metadata, and directory placement by note ID."
     )]
     pub async fn get_note(
         &self,
@@ -904,14 +935,15 @@ impl NoteMcpServer {
 
     #[tool(
         name = "list_notes",
-        description = "List note summaries with optional limit, offset, and label selector filters."
+        description = "List note summaries with pagination, optional label selectors, and a directory scope."
     )]
     pub async fn list_notes(
         &self,
         params: Parameters<ListNotesRequest>,
     ) -> Result<Json<NoteListResponse>, ErrorData> {
+        let scope = params.0.directory_scope.parse()?;
         let (limit, offset, label) = normalized_list_notes_request(params.0);
-        let notes = list_notes_tool(&self.ctx, Some(limit), Some(offset), label)
+        let notes = list_notes_tool_scoped(&self.ctx, Some(limit), Some(offset), label, scope)
             .await
             .map_err(to_error_data)?;
         Ok(Json(NoteListResponse {
@@ -921,18 +953,182 @@ impl NoteMcpServer {
 
     #[tool(
         name = "semantic_search",
-        description = "Search note summaries semantically with an optional label selector."
+        description = "Search note summaries semantically with an optional label selector and directory scope."
     )]
     pub async fn semantic_search(
         &self,
         params: Parameters<SemanticSearchRequest>,
     ) -> Result<Json<SemanticSearchResponse>, ErrorData> {
-        let results = semantic_search_tool(&self.ctx, params.0.into())
+        let scope = params.0.directory_scope.parse()?;
+        let results = semantic_search_tool_scoped(&self.ctx, params.0.into(), scope)
             .await
             .map_err(to_error_data)?;
         Ok(Json(SemanticSearchResponse {
             results: results.into_iter().map(Into::into).collect(),
         }))
+    }
+
+    #[tool(
+        name = "count_notes",
+        description = "Count active notes matching an optional label selector and directory scope."
+    )]
+    pub async fn count_notes(
+        &self,
+        params: Parameters<CountNotesRequest>,
+    ) -> Result<Json<CountNotesResponse>, ErrorData> {
+        let request = params.0;
+        let scope = request.directory_scope.parse()?;
+        let total = count_notes_scoped(&self.ctx, request.label, scope)
+            .await
+            .map_err(to_error_data)?;
+        Ok(Json(CountNotesResponse { total }))
+    }
+
+    #[tool(
+        name = "list_directories",
+        description = "List a page of direct child directories. Omit parent_id to list the top level and discover the system root ID."
+    )]
+    pub async fn list_directories(
+        &self,
+        params: Parameters<ListDirectoriesRequest>,
+    ) -> Result<Json<ListDirectoriesResponse>, ErrorData> {
+        let request = params.0;
+        let result = list_directories(&self.ctx, request.parent_id, request.limit, request.offset)
+            .await
+            .map_err(to_error_data)?;
+        Ok(Json(ListDirectoriesResponse {
+            directories: result.directories.into_iter().map(Into::into).collect(),
+            total: result.total,
+            root_directory_id: result.root_directory_id.into(),
+        }))
+    }
+
+    #[tool(
+        name = "get_directory",
+        description = "Read a directory's Markdown description, breadcrumbs, and separately paginated direct child directories and note summaries."
+    )]
+    pub async fn get_directory(
+        &self,
+        params: Parameters<GetDirectoryRequest>,
+    ) -> Result<Json<GetDirectoryResponse>, ErrorData> {
+        let request = params.0;
+        let result = get_directory(
+            &self.ctx,
+            &request.id,
+            DirectoryOverviewOptions {
+                directory_limit: request.directory_limit,
+                directory_offset: request.directory_offset,
+                note_limit: request.note_limit,
+                note_offset: request.note_offset,
+            },
+        )
+        .await
+        .map_err(to_error_data)?;
+        Ok(Json(GetDirectoryResponse {
+            directory: result.directory.into(),
+            breadcrumbs: result.breadcrumbs.into_iter().map(Into::into).collect(),
+            directories: result.directories.into_iter().map(Into::into).collect(),
+            directory_total: result.directory_total,
+            notes: result
+                .notes
+                .into_iter()
+                .map(NoteSummaryData::from)
+                .map(Into::into)
+                .collect(),
+            active_note_count: result.active_note_count,
+            trashed_note_count: result.trashed_note_count,
+            root_directory_id: result.root_directory_id.into(),
+        }))
+    }
+
+    #[tool(
+        name = "create_directory",
+        description = "Create a virtual directory with an optional Markdown description and parent ID."
+    )]
+    pub async fn create_directory(
+        &self,
+        params: Parameters<CreateDirectoryRequest>,
+    ) -> Result<Json<DirectorySchema>, ErrorData> {
+        let request = params.0;
+        let directory = create_directory(
+            &self.ctx,
+            CreateDirectoryInput {
+                parent_id: request.parent_id,
+                name: request.name,
+                description: request.description,
+            },
+        )
+        .await
+        .map_err(to_error_data)?;
+        Ok(Json(directory.into()))
+    }
+
+    #[tool(
+        name = "patch_directory",
+        description = "Rename, move, or edit a directory using its current revision. Read the directory again after a revision conflict."
+    )]
+    pub async fn patch_directory(
+        &self,
+        params: Parameters<PatchDirectoryRequest>,
+    ) -> Result<Json<DirectorySchema>, ErrorData> {
+        let request = params.0;
+        let directory = patch_directory(
+            &self.ctx,
+            &request.id,
+            PatchDirectoryInput {
+                expected_revision: request.expected_revision,
+                name: request.name,
+                description: request.description,
+                parent_id: request.parent_id,
+            },
+        )
+        .await
+        .map_err(to_error_data)?;
+        Ok(Json(directory.into()))
+    }
+
+    #[tool(
+        name = "delete_directory",
+        description = "Delete an empty virtual directory using its current revision. Child directories, active notes, and trashed notes prevent deletion."
+    )]
+    pub async fn delete_directory(
+        &self,
+        params: Parameters<DeleteDirectoryRequest>,
+    ) -> Result<Json<DeleteDirectoryResponse>, ErrorData> {
+        let request = params.0;
+        delete_directory(&self.ctx, &request.id, request.expected_revision)
+            .await
+            .map_err(to_error_data)?;
+        Ok(Json(DeleteDirectoryResponse { deleted: true }))
+    }
+
+    #[tool(
+        name = "move_notes",
+        description = "Atomically move 1–100 notes to a directory using each note's placement_revision. Use the root ID to unfile notes. After a revision conflict, re-read the placements before deciding where to move."
+    )]
+    pub async fn move_notes(
+        &self,
+        params: Parameters<MoveNotesRequest>,
+    ) -> Result<Json<MoveNotesResponse>, ErrorData> {
+        let request = params.0;
+        let entries = request
+            .entries
+            .into_iter()
+            .map(|entry| MoveNoteEntry {
+                note_id: entry.note_id,
+                expected_placement_revision: entry.expected_placement_revision,
+            })
+            .collect();
+        let entries = move_notes(&self.ctx, &request.directory_id, entries)
+            .await
+            .map_err(to_error_data)?
+            .into_iter()
+            .map(|entry| MoveNoteResponseEntry {
+                note_id: entry.note_id,
+                location: entry.location.into(),
+            })
+            .collect();
+        Ok(Json(MoveNotesResponse { entries }))
     }
 
     #[tool(
@@ -1123,6 +1319,13 @@ fn note_mutation_result(result: anyhow::Result<NoteMutationData>) -> CallToolRes
 }
 
 fn to_error_data(error: anyhow::Error) -> ErrorData {
+    if let Some(error) = error
+        .chain()
+        .next()
+        .and_then(|error| error.downcast_ref::<DirectoryError>())
+    {
+        return directory_error_data(error);
+    }
     if error.downcast_ref::<note_core::ValidationError>().is_some()
         || error
             .downcast_ref::<note_core::LabelKeyValidationError>()
@@ -1704,7 +1907,7 @@ mod tests {
             .iter()
             .map(|tool| tool.name.to_string())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 52);
+        assert_eq!(names.len(), 59);
         names.sort();
         for name in crate::org::NOTE_TOOL_NAMES {
             assert!(names.iter().any(|registered| registered == name));
@@ -1736,6 +1939,7 @@ mod tests {
             limit: Some(u32::MAX),
             offset: Some(7),
             label: Some("topic=rust".into()),
+            directory_scope: DirectoryScopeRequest::default(),
         });
 
         assert_eq!(limit, 1_000);
@@ -1754,6 +1958,7 @@ mod tests {
                 limit: None,
                 offset: None,
                 label: None,
+                directory_scope: DirectoryScopeRequest::default(),
             }))
             .await
             .unwrap()
@@ -1775,6 +1980,7 @@ mod tests {
                 limit: Some(0),
                 offset: None,
                 label: None,
+                directory_scope: DirectoryScopeRequest::default(),
             }))
             .await
             .unwrap()
@@ -1786,6 +1992,7 @@ mod tests {
                 limit: Some(2),
                 offset: Some(1),
                 label: None,
+                directory_scope: DirectoryScopeRequest::default(),
             }))
             .await
             .unwrap()
@@ -1805,7 +2012,11 @@ mod tests {
         let server = test_server(ctx, backend);
 
         let save_input = tool_schema(&server, "save_note", false);
-        assert_exact_closed_object(&save_input, &save_input, &["content", "labels", "title"]);
+        assert_exact_closed_object(
+            &save_input,
+            &save_input,
+            &["content", "directory_id", "labels", "title"],
+        );
         let update_input = tool_schema(&server, "replace_note", false);
         assert_exact_closed_object(
             &update_input,
@@ -1928,11 +2139,31 @@ mod tests {
         );
 
         let list_input = tool_schema(&server, "list_notes", false);
-        assert_exact_open_object(&list_input, &["label", "limit", "offset"]);
+        assert_exact_open_object(
+            &list_input,
+            &[
+                "directory_id",
+                "label",
+                "limit",
+                "offset",
+                "recursive",
+                "scope",
+            ],
+        );
         assert!(schema_allows_null(&list_input["properties"]["label"]));
         assert!(required_names(&list_input).is_empty());
         let search_input = tool_schema(&server, "semantic_search", false);
-        assert_exact_open_object(&search_input, &["label", "limit", "query"]);
+        assert_exact_open_object(
+            &search_input,
+            &[
+                "directory_id",
+                "label",
+                "limit",
+                "query",
+                "recursive",
+                "scope",
+            ],
+        );
         assert!(schema_allows_null(&search_input["properties"]["label"]));
         assert_eq!(
             list_input["properties"]["label"]["type"],
@@ -1959,8 +2190,11 @@ mod tests {
             summary,
             &[
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "title",
                 "updated_at",
@@ -1979,10 +2213,14 @@ mod tests {
             &detail_output,
             &[
                 "attachments",
+                "breadcrumbs",
                 "content",
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "title",
                 "updated_at",
@@ -2009,8 +2247,11 @@ mod tests {
             hit,
             &[
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "score",
                 "title",
@@ -2065,7 +2306,13 @@ mod tests {
     fn response_schema_types_have_exact_fields() {
         assert_eq!(
             property_names(&serde_json::to_value(schemars::schema_for!(SaveNoteResponse)).unwrap()),
-            vec!["id", "revision"]
+            vec![
+                "directory_id",
+                "id",
+                "placement_revision",
+                "placement_updated_at",
+                "revision"
+            ]
         );
         assert_eq!(
             property_names(
@@ -2079,8 +2326,11 @@ mod tests {
             ),
             vec![
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "title",
                 "updated_at"
@@ -2092,10 +2342,14 @@ mod tests {
             ),
             vec![
                 "attachments",
+                "breadcrumbs",
                 "content",
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "title",
                 "updated_at",
@@ -2107,8 +2361,11 @@ mod tests {
             ),
             vec![
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "score",
                 "title",
@@ -2354,6 +2611,7 @@ mod tests {
                 title: "Stored".into(),
                 content: "Body".into(),
                 labels: vec![],
+                directory_id: None,
             }))
             .await
             .unwrap()
@@ -2437,6 +2695,7 @@ mod tests {
                     title: title.into(),
                     content: "Body".into(),
                     labels,
+                    directory_id: None,
                 }))
                 .await
                 .unwrap();
@@ -2470,6 +2729,7 @@ mod tests {
                     ("type".into(), "ietf-rfc".into()),
                     ("owner".into(), "protocols".into()),
                 ],
+                directory_id: None,
             }))
             .await
             .unwrap();
@@ -2539,6 +2799,7 @@ mod tests {
                 title: "Typed".into(),
                 content: "Body".into(),
                 labels: vec![("type".into(), "ietf-rfc".into())],
+                directory_id: None,
             }))
             .await
             .unwrap();
@@ -2681,6 +2942,7 @@ mod tests {
                 title: "Typed rollback".into(),
                 content: "Body".into(),
                 labels: vec![("type".into(), "ietf-rfc".into())],
+                directory_id: None,
             }))
             .await
             .unwrap();
@@ -2749,6 +3011,7 @@ mod tests {
                     limit: None,
                     offset: None,
                     label: Some("status=ready&~==secret".into()),
+                    directory_scope: DirectoryScopeRequest::default(),
                 }))
                 .await,
         );
@@ -2762,6 +3025,7 @@ mod tests {
                         query: query.into(),
                         limit,
                         label: Some("~project==%ZZ".into()),
+                        directory_scope: DirectoryScopeRequest::default(),
                     }))
                     .await,
             );
@@ -2779,6 +3043,7 @@ mod tests {
                 title: "Threshold marker".into(),
                 content: "unrelated body".into(),
                 labels: vec![],
+                directory_id: None,
             }))
             .await
             .unwrap()
@@ -2792,6 +3057,7 @@ mod tests {
                 query: "Threshold marker".into(),
                 limit: 5,
                 label: None,
+                directory_scope: DirectoryScopeRequest::default(),
             }))
             .await
             .unwrap()
@@ -2814,6 +3080,7 @@ mod tests {
                 query: "Threshold marker".into(),
                 limit: 5,
                 label: None,
+                directory_scope: DirectoryScopeRequest::default(),
             }))
             .await
             .unwrap()
@@ -2855,6 +3122,7 @@ mod tests {
                 title: "Editable".into(),
                 content: "first".into(),
                 labels: vec![],
+                directory_id: None,
             }))
             .await
             .unwrap()
@@ -2919,6 +3187,7 @@ mod tests {
                 title: "Standalone".into(),
                 content: "searchable body".into(),
                 labels: vec![("topic".into(), "rust".into())],
+                directory_id: None,
             }))
             .await
             .unwrap()
@@ -2978,10 +3247,14 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             [
                 "attachments",
+                "breadcrumbs",
                 "content",
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "title",
                 "updated_at"
@@ -3108,6 +3381,7 @@ mod tests {
                 limit: None,
                 offset: None,
                 label: None,
+                directory_scope: DirectoryScopeRequest::default(),
             }))
             .await
             .unwrap()
@@ -3122,8 +3396,11 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             [
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "title",
                 "updated_at"
@@ -3141,6 +3418,7 @@ mod tests {
                 query: "updated searchable body".into(),
                 limit: 5,
                 label: None,
+                directory_scope: DirectoryScopeRequest::default(),
             }))
             .await
             .unwrap()
@@ -3159,8 +3437,11 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             [
                 "created_at",
+                "directory_id",
                 "id",
                 "labels",
+                "placement_revision",
+                "placement_updated_at",
                 "revision",
                 "score",
                 "title",
@@ -3200,6 +3481,7 @@ mod tests {
                 title: "Rejected".into(),
                 content: "Body".into(),
                 labels: vec![],
+                directory_id: None,
             }))
             .await
             .unwrap()
@@ -3255,6 +3537,7 @@ mod tests {
                 title: "Faults".into(),
                 content: "Body".into(),
                 labels: vec![],
+                directory_id: None,
             }))
             .await
             .unwrap()

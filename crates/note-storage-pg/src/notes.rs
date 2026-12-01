@@ -1,6 +1,6 @@
 use crate::connection::map_sqlx_error;
 use crate::PgSession;
-use note_core::{LabelSelector, Note, NoteAttachment, NoteListItem};
+use note_core::{Directory, LabelSelector, Note, NoteAttachment, NoteListItem, NoteLocation};
 use note_storage::{
     resolve_label_selectors, ActiveNoteSource, AttachmentMetadataUpdate, DeletedNoteSnapshot,
     NewNote, NoteFieldsUpdate, NoteMutationResult, NoteUpdate, NotesRepository,
@@ -9,6 +9,7 @@ use note_storage::{
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder};
+use std::collections::HashMap;
 
 fn classify_note_mutation(
     row: (Option<i64>, Option<i64>, Option<bool>),
@@ -161,6 +162,66 @@ fn push_balanced_conjunction(
 
 #[async_trait::async_trait]
 impl NotesRepository for PgSession {
+    async fn all_directories(&self) -> StorageResult<Vec<Directory>> {
+        PgSession::all_directories(self).await
+    }
+
+    async fn insert_directory(&self, directory: &Directory) -> StorageResult<()> {
+        PgSession::insert_directory(self, directory).await
+    }
+
+    async fn update_directory(
+        &self,
+        directory: &Directory,
+        expected_revision: i64,
+    ) -> StorageResult<bool> {
+        PgSession::update_directory(self, directory, expected_revision).await
+    }
+
+    async fn delete_directory(&self, id: &str, expected_revision: i64) -> StorageResult<bool> {
+        PgSession::delete_directory(self, id, expected_revision).await
+    }
+
+    async fn note_locations(
+        &self,
+        note_ids: &[String],
+    ) -> StorageResult<HashMap<String, NoteLocation>> {
+        PgSession::note_locations(self, note_ids).await
+    }
+
+    async fn set_note_location(
+        &self,
+        note_id: &str,
+        location: &NoteLocation,
+        expected_revision: i64,
+    ) -> StorageResult<bool> {
+        PgSession::set_note_location(self, note_id, location, expected_revision).await
+    }
+
+    async fn directory_note_counts(&self, directory_id: &str) -> StorageResult<(usize, usize)> {
+        PgSession::directory_note_counts(self, directory_id).await
+    }
+
+    async fn directory_note_ids(&self, directory_ids: &[String]) -> StorageResult<Vec<String>> {
+        PgSession::directory_note_ids(self, directory_ids).await
+    }
+
+    async fn note_summaries_by_ids(
+        &self,
+        ids: &[String],
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> StorageResult<Vec<NoteListItem>> {
+        if ids.is_empty() || normalize_limit(limit) == Some(0) {
+            return Ok(Vec::new());
+        }
+        self.summary_page(&[], Some(ids), limit, offset)
+            .await?
+            .into_iter()
+            .map(SummaryRow::into_summary)
+            .collect()
+    }
+
     async fn get_sync_note(&self, id: &str) -> StorageResult<Option<Note>> {
         let mut connection = self.connection().await?;
         sqlx::query_as::<_, NoteRow>(
@@ -698,14 +759,10 @@ impl NotesRepository for PgSession {
         if normalize_limit(limit) == Some(0) {
             return Ok(Vec::new());
         }
-        if selectors.is_empty() {
-            let rows = self.active_summary_page(limit, offset).await?;
-            return rows.into_iter().map(SummaryRow::into_summary).collect();
-        }
         let Some(resolved) = self.resolved_label_selectors(selectors).await? else {
             return Ok(Vec::new());
         };
-        let rows = self.filtered_summary_page(&resolved, limit, offset).await?;
+        let rows = self.summary_page(&resolved, None, limit, offset).await?;
         rows.into_iter().map(SummaryRow::into_summary).collect()
     }
 
@@ -913,46 +970,10 @@ impl PgSession {
             .map_err(|error| map_sqlx_error("query notes", error))
     }
 
-    async fn active_summary_page(
-        &self,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> StorageResult<Vec<SummaryRow>> {
-        let mut connection = self.connection().await?;
-        sqlx::query_as::<_, SummaryRow>(
-            "SELECT n.id, n.title, n.created_at, n.updated_at, n.note_revision, n.deleted_at, labels.labels
-             FROM notes n
-             CROSS JOIN LATERAL (
-                 SELECT COALESCE(
-                     jsonb_agg(
-                         jsonb_build_object(
-                             'key', lk.key,
-                             'value', nl.value,
-                             'description', lk.description,
-                             'value_type', lk.value_type
-                         )
-                         ORDER BY lk.key
-                     ),
-                     '[]'::jsonb
-                 ) AS labels
-                 FROM note_labels nl
-                 JOIN label_keys lk ON lk.id = nl.label_key_id
-                 WHERE nl.note_id = n.id
-             ) labels
-             WHERE n.deleted_at IS NULL
-             ORDER BY n.created_at DESC, n.id ASC
-             LIMIT $1 OFFSET $2",
-        )
-        .bind(normalize_limit(limit))
-        .bind(offset.unwrap_or(0).max(0))
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(|error| map_sqlx_error("query note summaries", error))
-    }
-
-    async fn filtered_summary_page(
+    async fn summary_page(
         &self,
         selectors: &[ResolvedLabelSelector],
+        ids: Option<&[String]>,
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> StorageResult<Vec<SummaryRow>> {
@@ -979,6 +1000,9 @@ impl PgSession {
              WHERE n.deleted_at IS NULL",
         );
         push_label_predicates(&mut builder, "n", selectors);
+        if let Some(ids) = ids {
+            builder.push(" AND n.id = ANY(").push_bind(ids).push(")");
+        }
         builder
             .push(" ORDER BY n.created_at DESC, n.id ASC LIMIT ")
             .push_bind(normalize_limit(limit))

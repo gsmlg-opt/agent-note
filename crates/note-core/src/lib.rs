@@ -18,3 +18,6 @@ pub use content_patch::*;
 
 pub mod sync;
 pub use sync::{SyncConfig, SyncRule};
+
+pub mod directories;
+pub use directories::*;

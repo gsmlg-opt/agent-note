@@ -193,7 +193,7 @@ async fn rig() -> Rig {
     let ctx = Context::with_embedding_job_notifier(
         backend.clone(),
         Arc::new(StubEmbedder),
-        note_embedding::EmbeddingBackendInfo::local_bge_m3(),
+        note_embedding::EmbeddingBackendInfo::stub(),
         Arc::new(EventNotifier::new(events.clone())),
         attachments.clone(),
     )
@@ -1123,7 +1123,7 @@ async fn patch_acknowledges_and_notifies_without_a_post_commit_metadata_read() {
     let ctx = Context::with_embedding_job_notifier(
         backend.clone(),
         Arc::new(StubEmbedder),
-        note_embedding::EmbeddingBackendInfo::local_bge_m3(),
+        note_embedding::EmbeddingBackendInfo::stub(),
         wake.clone(),
         Arc::new(FilesystemAttachmentStore::new(
             dir.path().join("attachments"),

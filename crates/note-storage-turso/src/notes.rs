@@ -1,12 +1,14 @@
 use crate::connection::map_turso_error;
-use crate::labels::labels_for_note_unlocked;
+use crate::directories::encode_id_set;
+use crate::labels::{labels_for_note_unlocked, labels_for_notes_unlocked};
 use crate::TursoSession;
-use note_core::{LabelSelector, Note, NoteAttachment, NoteListItem};
+use note_core::{Directory, LabelSelector, Note, NoteAttachment, NoteListItem, NoteLocation};
 use note_storage::{
     resolve_label_selectors, ActiveNoteSource, AttachmentMetadataUpdate, DeletedNoteSnapshot,
     NewNote, NoteFieldsUpdate, NoteMutationResult, NoteUpdate, NotesRepository,
     PersistedAttachment, ResolvedLabelSelector, StorageError, StorageErrorKind, StorageResult,
 };
+use std::collections::HashMap;
 use tokio::sync::OwnedMutexGuard;
 
 const NOTE_MUTATION_SAVEPOINT: &str = "note_mutation_cas";
@@ -260,6 +262,78 @@ impl TursoSession {
         }
         Ok(note_ids)
     }
+
+    async fn note_summary_page(
+        &self,
+        selectors: &[LabelSelector],
+        ids: Option<&[String]>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> StorageResult<Vec<NoteListItem>> {
+        let _operation_guard = self.operation_guard().await;
+        let resolved = if selectors.is_empty() {
+            None
+        } else {
+            let Some(resolved) = self.resolved_label_selectors(selectors).await? else {
+                return Ok(Vec::new());
+            };
+            Some(resolved)
+        };
+        let mut sql =
+            "SELECT n.id, n.title, n.created_at, n.updated_at, n.note_revision, n.deleted_at
+             FROM notes n WHERE n.deleted_at IS NULL"
+                .to_string();
+        let mut params = Vec::<turso::Value>::new();
+        if let Some(resolved) = &resolved {
+            push_label_predicates(&mut sql, &mut params, "n", resolved)?;
+        }
+        if let Some(ids) = ids {
+            params.push(encode_id_set(ids)?.into());
+            sql.push_str(&format!(
+                " AND n.id IN (SELECT value FROM json_each(?{}))",
+                params.len()
+            ));
+        }
+        sql.push_str(" ORDER BY n.created_at DESC, n.id ASC");
+        if limit.is_some() || offset.is_some() {
+            sql.push_str(" LIMIT ? OFFSET ?");
+            params.push(limit.unwrap_or(-1).into());
+            params.push(offset.unwrap_or(0).max(0).into());
+        }
+
+        let mut rows = self
+            .connection
+            .query(&sql, turso::params_from_iter(params))
+            .await
+            .map_err(|error| map_turso_error("query note summaries", error))?;
+        let mut decoded = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|error| map_turso_error("read note summaries", error))?
+        {
+            decoded.push(decode_summary_row(&row)?);
+        }
+        drop(rows);
+        if decoded.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let note_ids = decoded.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+        let mut labels = labels_for_notes_unlocked(self, &encode_id_set(&note_ids)?).await?;
+        Ok(decoded
+            .into_iter()
+            .map(|row| NoteListItem {
+                labels: labels.remove(&row.id).unwrap_or_default(),
+                id: row.id,
+                title: row.title,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+                revision: row.revision,
+                deleted_at: row.deleted_at,
+            })
+            .collect())
+    }
 }
 
 fn push_label_predicates(
@@ -322,6 +396,62 @@ fn push_balanced_conjunction(sql: &mut String, predicates: &[String]) {
 
 #[async_trait::async_trait]
 impl NotesRepository for TursoSession {
+    async fn all_directories(&self) -> StorageResult<Vec<Directory>> {
+        TursoSession::all_directories(self).await
+    }
+
+    async fn insert_directory(&self, directory: &Directory) -> StorageResult<()> {
+        TursoSession::insert_directory(self, directory).await
+    }
+
+    async fn update_directory(
+        &self,
+        directory: &Directory,
+        expected_revision: i64,
+    ) -> StorageResult<bool> {
+        TursoSession::update_directory(self, directory, expected_revision).await
+    }
+
+    async fn delete_directory(&self, id: &str, expected_revision: i64) -> StorageResult<bool> {
+        TursoSession::delete_directory(self, id, expected_revision).await
+    }
+
+    async fn note_locations(
+        &self,
+        note_ids: &[String],
+    ) -> StorageResult<HashMap<String, NoteLocation>> {
+        TursoSession::note_locations(self, note_ids).await
+    }
+
+    async fn set_note_location(
+        &self,
+        note_id: &str,
+        location: &NoteLocation,
+        expected_revision: i64,
+    ) -> StorageResult<bool> {
+        TursoSession::set_note_location(self, note_id, location, expected_revision).await
+    }
+
+    async fn directory_note_counts(&self, directory_id: &str) -> StorageResult<(usize, usize)> {
+        TursoSession::directory_note_counts(self, directory_id).await
+    }
+
+    async fn directory_note_ids(&self, directory_ids: &[String]) -> StorageResult<Vec<String>> {
+        TursoSession::directory_note_ids(self, directory_ids).await
+    }
+
+    async fn note_summaries_by_ids(
+        &self,
+        ids: &[String],
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> StorageResult<Vec<NoteListItem>> {
+        if ids.is_empty() || limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        self.note_summary_page(&[], Some(ids), limit, offset).await
+    }
+
     async fn get_sync_note(&self, id: &str) -> StorageResult<Option<Note>> {
         let _operation_guard = self.operation_guard().await;
         let mut rows = self
@@ -1064,59 +1194,7 @@ impl NotesRepository for TursoSession {
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> StorageResult<Vec<NoteListItem>> {
-        let _operation_guard = self.operation_guard().await;
-        let resolved = if selectors.is_empty() {
-            None
-        } else {
-            let Some(resolved) = self.resolved_label_selectors(selectors).await? else {
-                return Ok(Vec::new());
-            };
-            Some(resolved)
-        };
-        let mut sql =
-            "SELECT n.id, n.title, n.created_at, n.updated_at, n.note_revision, n.deleted_at
-                       FROM notes n WHERE n.deleted_at IS NULL"
-                .to_string();
-        let mut params = Vec::<turso::Value>::new();
-        if let Some(resolved) = &resolved {
-            push_label_predicates(&mut sql, &mut params, "n", resolved)?;
-        }
-
-        sql.push_str(" ORDER BY n.created_at DESC, n.id ASC");
-        if limit.is_some() || offset.is_some() {
-            sql.push_str(" LIMIT ? OFFSET ?");
-            params.push(limit.unwrap_or(-1).into());
-            params.push(offset.unwrap_or(0).max(0).into());
-        }
-
-        let mut rows = self
-            .connection
-            .query(&sql, turso::params_from_iter(params))
-            .await
-            .map_err(|error| map_turso_error("query note summaries", error))?;
-        let mut decoded = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .await
-            .map_err(|error| map_turso_error("read note summaries", error))?
-        {
-            decoded.push(decode_summary_row(&row)?);
-        }
-        drop(rows);
-
-        let mut notes = Vec::with_capacity(decoded.len());
-        for row in decoded {
-            notes.push(NoteListItem {
-                labels: labels_for_note_unlocked(self, &row.id).await?,
-                id: row.id,
-                title: row.title,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-                revision: row.revision,
-                deleted_at: row.deleted_at,
-            });
-        }
-        Ok(notes)
+        self.note_summary_page(selectors, None, limit, offset).await
     }
 
     async fn list_deleted_note_summaries(&self) -> StorageResult<Vec<NoteListItem>> {

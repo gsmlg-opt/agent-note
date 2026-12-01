@@ -145,7 +145,9 @@ async fn connect_runs_migrations_with_all_expected_tables_and_indexes() {
         "label_keys",
         "note_chunk_embeddings",
         "note_chunks",
+        "note_directories",
         "note_labels",
+        "note_placements",
         "notes",
         "org_dependencies",
         "org_documents",
@@ -192,6 +194,7 @@ async fn connect_runs_migrations_with_all_expected_tables_and_indexes() {
         ("idx_note_chunks_hash", "btree"),
         ("idx_note_chunks_status", "btree"),
         ("idx_note_labels_key_value", "btree"),
+        ("idx_note_placements_directory", "btree"),
         ("idx_notes_title_fts", "gin"),
         ("idx_org_attempts_item_number", "btree"),
         ("idx_org_dependencies_target", "btree"),
@@ -551,14 +554,14 @@ async fn ordered_migrations_preserve_existing_notes() {
 
     let migrated = PgStorage::connect(&database.url, 2)
         .await
-        .expect("apply pending PostgreSQL migrations 3 through 6");
+        .expect("apply pending PostgreSQL migrations 3 through 9");
     let inspection = database.inspect_pool().await;
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&inspection)
             .await
             .expect("read ordered migration versions");
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     let archived_at_nullable: String = sqlx::query_scalar(
         "SELECT is_nullable
          FROM information_schema.columns
@@ -580,13 +583,27 @@ async fn ordered_migrations_preserve_existing_notes() {
     inspection.close().await;
 
     let session = migrated.connect_session().await.unwrap();
+    let note = session
+        .get_note("migration-survivor")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        session
-            .get_note_content("migration-survivor")
-            .await
-            .unwrap(),
-        Some("preserved".to_owned())
+        (
+            note.content.as_str(),
+            note.created_at,
+            note.updated_at,
+            note.revision
+        ),
+        ("preserved", 1, 1, 1)
     );
+    let root = note_core::ROOT_DIRECTORY_ID;
+    assert_eq!(session.directory_note_counts(root).await.unwrap(), (1, 0));
+    assert_eq!(
+        session.directory_note_ids(&[root.into()]).await.unwrap(),
+        ["migration-survivor"]
+    );
+    assert!(session.note_locations(&[note.id]).await.unwrap().is_empty());
     let workspace_id = WorkspaceId::from_str("11111111-1111-4111-8111-111111111111").unwrap();
     let document = session
         .get_org_document(DocumentId::from_str("22222222-2222-4222-8222-222222222222").unwrap())

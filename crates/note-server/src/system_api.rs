@@ -613,7 +613,9 @@ mod tests {
         assert!(entries.next().is_none());
 
         let export: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(export["version"], 2);
+        assert_eq!(export["version"], 3);
+        assert_eq!(export["directories"], serde_json::json!([]));
+        assert_eq!(export["note_placements"], serde_json::json!([]));
         assert_eq!(export["notes"].as_array().unwrap().len(), 1);
         assert_eq!(export["notes"][0]["title"], "Backup me");
         assert_eq!(export["notes"][0]["content"], "Complete note content");

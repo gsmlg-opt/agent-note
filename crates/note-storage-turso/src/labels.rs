@@ -4,6 +4,7 @@ use note_core::{Label, LabelKey, LabelValueType};
 use note_storage::{
     LabelRepository, LabelValueCount, StorageError, StorageErrorKind, StorageResult,
 };
+use std::collections::HashMap;
 use std::str::FromStr;
 
 #[async_trait::async_trait]
@@ -382,23 +383,59 @@ pub(crate) async fn labels_for_note_unlocked(
         .await
         .map_err(|error| map_turso_error("read note labels", error))?
     {
-        let value_type = row
-            .get::<String>(3)
-            .map_err(|error| map_turso_error("decode note label value type", error))?;
-        labels.push(Label {
-            key: row
-                .get::<String>(0)
-                .map_err(|error| map_turso_error("decode note label key", error))?,
-            value: row
-                .get::<String>(1)
-                .map_err(|error| map_turso_error("decode note label value", error))?,
-            description: row
-                .get::<String>(2)
-                .map_err(|error| map_turso_error("decode note label description", error))?,
-            value_type: parse_value_type(&value_type)?,
-        });
+        labels.push(decode_note_label(&row)?);
     }
     Ok(labels)
+}
+
+pub(crate) async fn labels_for_notes_unlocked(
+    session: &TursoSession,
+    note_ids_json: &str,
+) -> StorageResult<HashMap<String, Vec<Label>>> {
+    let mut rows = session
+        .connection
+        .query(
+            "SELECT lk.key, nl.value, lk.description, lk.value_type, nl.note_id
+             FROM note_labels nl JOIN label_keys lk ON lk.id = nl.label_key_id
+             WHERE nl.note_id IN (SELECT value FROM json_each(?1))
+             ORDER BY nl.note_id, nl.label_key_id",
+            turso::params![note_ids_json],
+        )
+        .await
+        .map_err(|error| map_turso_error("query note labels", error))?;
+    let mut labels = HashMap::<_, Vec<_>>::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|error| map_turso_error("read note labels", error))?
+    {
+        let note_id = row
+            .get::<String>(4)
+            .map_err(|error| map_turso_error("decode labeled note ID", error))?;
+        labels
+            .entry(note_id)
+            .or_default()
+            .push(decode_note_label(&row)?);
+    }
+    Ok(labels)
+}
+
+fn decode_note_label(row: &turso::Row) -> StorageResult<Label> {
+    let value_type = row
+        .get::<String>(3)
+        .map_err(|error| map_turso_error("decode note label value type", error))?;
+    Ok(Label {
+        key: row
+            .get(0)
+            .map_err(|error| map_turso_error("decode note label key", error))?,
+        value: row
+            .get(1)
+            .map_err(|error| map_turso_error("decode note label value", error))?,
+        description: row
+            .get(2)
+            .map_err(|error| map_turso_error("decode note label description", error))?,
+        value_type: parse_value_type(&value_type)?,
+    })
 }
 
 fn parse_value_type(value: &str) -> StorageResult<LabelValueType> {

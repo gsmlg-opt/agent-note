@@ -1,11 +1,13 @@
-use note_core::{Label, Note, NoteAttachment, NoteListItem};
+use note_core::{
+    DirectoryBreadcrumb, DirectoryScope, Label, NoteAttachment, NoteListItem, NoteLocation,
+};
 use note_pipelines::{
     bulk_update_note_labels as pipeline_bulk_update_note_labels, delete_note,
-    delete_note_attachment as pipeline_delete_note_attachment, get_note_attachment_by_id,
-    get_note_metadata, list_note_summaries, put_note_attachment as pipeline_put_note_attachment,
-    save_note, search_notes_filtered,
-    BulkUpdateNoteLabelsInput as PipelineBulkUpdateNoteLabelsInput, Context, ListNotesParams,
-    SaveNoteInput as PipelineSaveNoteInput,
+    delete_note_attachment as pipeline_delete_note_attachment, get_located_note,
+    get_note_attachment_by_id, list_located_note_summaries,
+    put_note_attachment as pipeline_put_note_attachment, save_note_in_directory,
+    search_notes_scoped, BulkUpdateNoteLabelsInput as PipelineBulkUpdateNoteLabelsInput, Context,
+    ListNotesParams, Located, SaveNoteInput as PipelineSaveNoteInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,10 +57,12 @@ pub struct NoteSummaryData {
     pub created_at: i64,
     pub updated_at: i64,
     pub revision: i64,
+    #[serde(flatten)]
+    pub location: NoteLocation,
 }
 
-impl From<NoteListItem> for NoteSummaryData {
-    fn from(note: NoteListItem) -> Self {
+impl From<Located<NoteListItem>> for NoteSummaryData {
+    fn from(Located { note, location }: Located<NoteListItem>) -> Self {
         Self {
             id: note.id,
             title: note.title,
@@ -66,6 +70,7 @@ impl From<NoteListItem> for NoteSummaryData {
             created_at: note.created_at,
             updated_at: note.updated_at,
             revision: note.revision,
+            location,
         }
     }
 }
@@ -80,21 +85,9 @@ pub struct NoteDetailData {
     pub created_at: i64,
     pub updated_at: i64,
     pub revision: i64,
-}
-
-impl From<Note> for NoteDetailData {
-    fn from(note: Note) -> Self {
-        Self {
-            id: note.id,
-            title: note.title,
-            content: note.content,
-            attachments: note.attachments.into_iter().map(Into::into).collect(),
-            labels: note.labels.into_iter().map(Into::into).collect(),
-            created_at: note.created_at,
-            updated_at: note.updated_at,
-            revision: note.revision,
-        }
-    }
+    #[serde(flatten)]
+    pub location: NoteLocation,
+    pub breadcrumbs: Vec<DirectoryBreadcrumb>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,13 +103,23 @@ pub struct SaveNoteToolInput {
 pub struct SaveNoteToolOutput {
     pub id: String,
     pub revision: i64,
+    #[serde(flatten)]
+    pub location: NoteLocation,
 }
 
 pub async fn save_note_tool(
     ctx: &Context,
     input: SaveNoteToolInput,
 ) -> anyhow::Result<SaveNoteToolOutput> {
-    let note = save_note(
+    save_note_tool_in_directory(ctx, input, None).await
+}
+
+pub(crate) async fn save_note_tool_in_directory(
+    ctx: &Context,
+    input: SaveNoteToolInput,
+    directory_id: Option<String>,
+) -> anyhow::Result<SaveNoteToolOutput> {
+    let Located { note, location } = save_note_in_directory(
         ctx,
         PipelineSaveNoteInput {
             title: input.title,
@@ -124,11 +127,13 @@ pub async fn save_note_tool(
             attachments: vec![],
             labels: input.labels,
         },
+        directory_id,
     )
     .await?;
     Ok(SaveNoteToolOutput {
         id: note.id,
         revision: note.revision,
+        location,
     })
 }
 
@@ -170,7 +175,20 @@ pub async fn bulk_update_note_labels_tool(
 }
 
 pub async fn get_note_tool(ctx: &Context, id: &str) -> anyhow::Result<Option<NoteDetailData>> {
-    Ok(get_note_metadata(ctx, id).await?.map(Into::into))
+    Ok(get_located_note(ctx, id)
+        .await?
+        .map(|(Located { note, location }, breadcrumbs)| NoteDetailData {
+            id: note.id,
+            title: note.title,
+            content: note.content,
+            attachments: note.attachments.into_iter().map(Into::into).collect(),
+            labels: note.labels.into_iter().map(Into::into).collect(),
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+            revision: note.revision,
+            location,
+            breadcrumbs,
+        }))
 }
 
 #[derive(Debug, Serialize)]
@@ -282,13 +300,24 @@ pub async fn list_notes_tool(
     offset: Option<i64>,
     label: Option<String>,
 ) -> anyhow::Result<Vec<NoteSummaryData>> {
-    Ok(list_note_summaries(
+    list_notes_tool_scoped(ctx, limit, offset, label, DirectoryScope::All).await
+}
+
+pub(crate) async fn list_notes_tool_scoped(
+    ctx: &Context,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    label: Option<String>,
+    scope: DirectoryScope,
+) -> anyhow::Result<Vec<NoteSummaryData>> {
+    Ok(list_located_note_summaries(
         ctx,
         ListNotesParams {
             limit,
             offset,
             label,
         },
+        scope,
     )
     .await?
     .into_iter()
@@ -313,24 +342,40 @@ pub struct SemanticSearchToolResult {
     pub labels: Vec<LabelData>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(flatten)]
+    pub location: NoteLocation,
 }
 
 pub async fn semantic_search_tool(
     ctx: &Context,
     input: SemanticSearchToolInput,
 ) -> anyhow::Result<Vec<SemanticSearchToolResult>> {
-    let results = search_notes_filtered(ctx, &input.query, input.limit, input.label).await?;
+    semantic_search_tool_scoped(ctx, input, DirectoryScope::All).await
+}
+
+pub(crate) async fn semantic_search_tool_scoped(
+    ctx: &Context,
+    input: SemanticSearchToolInput,
+    scope: DirectoryScope,
+) -> anyhow::Result<Vec<SemanticSearchToolResult>> {
+    let results = search_notes_scoped(ctx, &input.query, input.limit, input.label, scope).await?;
     Ok(results
         .into_iter()
-        .map(|result| SemanticSearchToolResult {
-            id: result.note.id,
-            title: result.note.title,
-            revision: result.note.revision,
-            score: result.score,
-            labels: result.note.labels.into_iter().map(Into::into).collect(),
-            created_at: result.note.created_at,
-            updated_at: result.note.updated_at,
-        })
+        .map(
+            |Located {
+                 note: result,
+                 location,
+             }| SemanticSearchToolResult {
+                id: result.note.id,
+                title: result.note.title,
+                revision: result.note.revision,
+                score: result.score,
+                labels: result.note.labels.into_iter().map(Into::into).collect(),
+                created_at: result.note.created_at,
+                updated_at: result.note.updated_at,
+                location,
+            },
+        )
         .collect())
 }
 
