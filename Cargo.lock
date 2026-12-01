@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "note-attachments"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "note-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agcodex-apply-patch",
  "aho-corasick",
@@ -3525,7 +3525,7 @@ dependencies = [
 
 [[package]]
 name = "note-embedding"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "note-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3561,7 +3561,7 @@ dependencies = [
 
 [[package]]
 name = "note-org"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3572,7 +3572,7 @@ dependencies = [
 
 [[package]]
 name = "note-pipelines"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "note-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "note-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "note-core",
@@ -3678,7 +3678,7 @@ dependencies = [
 
 [[package]]
 name = "note-storage-contract-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "note-core",
  "note-org",
@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "note-storage-pg"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3708,7 +3708,7 @@ dependencies = [
 
 [[package]]
 name = "note-storage-turso"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "note-core",

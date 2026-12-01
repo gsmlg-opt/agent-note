@@ -686,7 +686,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "note-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agcodex-apply-patch",
  "aho-corasick",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "note-frontend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "chrono",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "note-org"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
