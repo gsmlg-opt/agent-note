@@ -9,3 +9,4 @@
 /dev-data
 /config.toml
 /scripts
+__pycache__/
