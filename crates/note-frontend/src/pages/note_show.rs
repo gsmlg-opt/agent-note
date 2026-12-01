@@ -8,6 +8,7 @@ use yew_duskmoon::{Alert, Card, Chip, DmMarkdown};
 use yew_router::prelude::*;
 
 use crate::api;
+use crate::components::directories::MoveNotesDialog;
 use crate::components::Modal;
 use crate::export::{
     classify_pdf_error, export_menu_decision, export_menu_should_prevent_default,
@@ -191,6 +192,18 @@ pub fn note_show_page(props: &NoteShowProps) -> Html {
     let delete_pending = use_state(|| false);
     let delete_conflict = use_state(|| None::<api::NoteMutationApiError>);
     let delete_in_flight = use_mut_ref(|| false);
+    let move_note_open = use_state(|| false);
+    let move_notice = use_state(|| None::<(bool, String)>);
+    let move_refresh = use_state(|| 0u64);
+
+    {
+        let move_note_open = move_note_open.clone();
+        let move_notice = move_notice.clone();
+        use_effect_with(props.id.clone(), move |_| {
+            move_note_open.set(false);
+            move_notice.set(None);
+        });
+    }
 
     {
         let export_capabilities = export_capabilities.clone();
@@ -232,7 +245,7 @@ pub fn note_show_page(props: &NoteShowProps) -> Html {
         let delete_in_flight = delete_in_flight.clone();
         let delete_conflict = delete_conflict.clone();
         let id = props.id.clone();
-        use_effect_with(props.id.clone(), move |_| {
+        use_effect_with((props.id.clone(), *move_refresh), move |_| {
             let started_generation = {
                 let mut generation = load_generation.borrow_mut();
                 next_note_load_generation(&mut generation)
@@ -640,15 +653,61 @@ pub fn note_show_page(props: &NoteShowProps) -> Html {
         _ => html! {},
     };
 
+    let move_modal = match (*note)
+        .as_ref()
+        .filter(|note| *move_note_open && note.id == props.id)
+    {
+        Some(note) => {
+            let entries = vec![api::MoveNoteEntry {
+                note_id: note.id.clone(),
+                expected_placement_revision: note.location.placement_revision,
+            }];
+            let on_close = {
+                let move_note_open = move_note_open.clone();
+                Callback::from(move |_| move_note_open.set(false))
+            };
+            let on_finished = {
+                let move_note_open = move_note_open.clone();
+                let move_notice = move_notice.clone();
+                let move_refresh = move_refresh.clone();
+                let load_generation = load_generation.clone();
+                let generation = *load_generation.borrow();
+                Callback::from(move |result: Result<(), api::DirectoryError>| {
+                    if !note_load_is_current(generation, *load_generation.borrow()) {
+                        return;
+                    }
+                    move_note_open.set(false);
+                    let stale = result.is_err();
+                    let message = if stale {
+                        "The note placement changed. The latest state is loading. Review it before retrying."
+                    } else {
+                        "Note moved."
+                    };
+                    move_notice.set(Some((stale, message.to_owned())));
+                    move_refresh.set((*move_refresh).saturating_add(1));
+                })
+            };
+            html! { <MoveNotesDialog {entries} current={note.location.directory_id.clone()} {on_close} {on_finished} /> }
+        }
+        None => html! {},
+    };
+
     html! {
         <section class="stack">
             if let Some(err) = &*error {
                 <Alert variant={Some("error".to_string())}><span>{ err.clone() }</span></Alert>
             }
+            if let Some((stale, message)) = &*move_notice {
+                <Alert variant={Some(if *stale { "warning" } else { "success" }.to_string())}>
+                    <span role="status">{ message.clone() }</span>
+                </Alert>
+            }
+            <div inert={*move_note_open}>
             if *loading {
                 <p class="loading">{ "Loading…" }</p>
             } else if let Some(n) = (*note).as_ref().filter(|n| n.id == props.id) {
                 <Card title={Some(html! { <span>{ n.title.clone() }</span> })}>
+                    { note_directory_breadcrumbs(&n.breadcrumbs) }
                     <div class="note-copy-actions">
                         <button
                             type="button"
@@ -683,6 +742,13 @@ pub fn note_show_page(props: &NoteShowProps) -> Html {
                         >
                             { "Back" }
                         </Link<Route, NotesQueryParams>>
+                        if n.location.directory_id.is_some() {
+                            <button type="button" class="btn btn-outline" onclick={{
+                                let move_note_open = move_note_open.clone();
+                                let move_notice = move_notice.clone();
+                                Callback::from(move |_| { move_notice.set(None); move_note_open.set(true); })
+                            }}>{ "Move note" }</button>
+                        }
                         <button
                             type="button"
                             class="btn btn-error"
@@ -987,8 +1053,39 @@ pub fn note_show_page(props: &NoteShowProps) -> Html {
             } else {
                 <p class="empty">{ "Note not found." }</p>
             }
+            </div>
+            { move_modal }
             { delete_modal }
         </section>
+    }
+}
+
+fn note_directory_breadcrumbs(breadcrumbs: &[api::DirectoryCrumb]) -> Html {
+    if breadcrumbs.is_empty() {
+        return html! {};
+    }
+    html! {
+        <nav class="directory-breadcrumbs" aria-label="Note directory">
+            <ol>
+                { for breadcrumbs.iter().enumerate().map(|(index, crumb)| {
+                    let root = index == 0;
+                    let unfiled = root && breadcrumbs.len() == 1;
+                    let query = NotesQueryParams {
+                        scope: if unfiled { Some("unfiled".into()) }
+                            else { (!root).then(|| "directory".into()) },
+                        directory_id: (!root).then(|| crumb.id.clone()),
+                        ..NotesQueryParams::default()
+                    };
+                    html! {
+                        <li key={crumb.id.clone()}>
+                            <Link<Route, NotesQueryParams> to={Route::Notes} query={Some(query)}>
+                                { if unfiled { "Unfiled" } else if root { "All notes" } else { &crumb.name } }
+                            </Link<Route, NotesQueryParams>>
+                        </li>
+                    }
+                }) }
+            </ol>
+        </nav>
     }
 }
 

@@ -1,12 +1,23 @@
-use std::{collections::HashSet, ops::Deref, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Deref,
+    rc::Rc,
+};
 
 use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
-use yew_duskmoon::{Alert, Button, NativeButtonType};
+use yew_duskmoon::{
+    Alert, Button, Color, DataGrid, GridColumn, GridPin, GridRow, GridSelection, GridValueType,
+    NativeButtonType, Tooltip, TooltipContent, TooltipPlacement,
+};
 use yew_router::components::LinkProps;
 use yew_router::prelude::*;
 
 use crate::api;
+use crate::components::directories::{
+    last_directory_page_offset, scope_label, DirectoryAction, DirectoryDialog, DirectoryIndex,
+    DirectorySidebar, MoveNotesDialog,
+};
 use crate::components::icons;
 use crate::components::Modal;
 use crate::routes::{NotesQueryParams, Route, DEFAULT_NOTES_PAGE_SIZE};
@@ -139,7 +150,6 @@ impl Deref for SelectionState {
 enum SelectionAction {
     Replace(HashSet<String>),
     RetainVisible(HashSet<String>),
-    Toggle { id: String, selected: bool },
     Clear,
 }
 
@@ -151,13 +161,6 @@ impl Reducible for SelectionState {
         match action {
             SelectionAction::Replace(replacement) => next = replacement,
             SelectionAction::RetainVisible(visible) => next.retain(|id| visible.contains(id)),
-            SelectionAction::Toggle { id, selected } => {
-                if selected {
-                    next.insert(id);
-                } else {
-                    next.remove(&id);
-                }
-            }
             SelectionAction::Clear => next.clear(),
         }
         Self(next).into()
@@ -351,6 +354,7 @@ fn batch_toolbar(
     refs: BatchLabelToolbarRefs,
     on_open: Callback<BatchLabelMode>,
     on_delete: Callback<()>,
+    on_move: Callback<MouseEvent>,
 ) -> Html {
     let disabled = selected_count == 0 || batch_mutating || workflow_open;
     let open = |mode| {
@@ -384,6 +388,9 @@ fn batch_toolbar(
                 <button ref={add_ref} type="button" class="btn btn-outline" disabled={disabled} onclick={open(BatchLabelMode::Add)}>{ "Add label" }</button>
                 <button ref={update_ref} type="button" class="btn btn-outline" disabled={disabled} onclick={open(BatchLabelMode::Update)}>{ "Update label" }</button>
                 <button ref={remove_ref} type="button" class="btn btn-outline" disabled={disabled} onclick={open(BatchLabelMode::Remove)}>{ "Remove label" }</button>
+                <button type="button" class="btn btn-outline" disabled={disabled || selected_count > 100}
+                    title={(selected_count > 100).then_some("Select at most 100 notes to move at a time")}
+                    onclick={on_move}>{ "Move selected" }</button>
                 <button ref={delete_ref} type="button" class="btn btn-error" disabled={disabled} onclick={delete}>{ "Delete selected" }</button>
                 <Link<Route, NotesQueryParams> to={Route::NewNote} query={Some(notes_query.clone())} classes={classes!("btn", "btn-primary")}>{ "New note" }</Link<Route, NotesQueryParams>>
             </div>
@@ -688,10 +695,6 @@ fn batch_label_form(
     }
 }
 
-fn select_all_is_indeterminate(selected_visible_count: usize, visible_count: usize) -> bool {
-    selected_visible_count > 0 && selected_visible_count < visible_count
-}
-
 fn selection_reconciliation_visible_ids(
     loading: bool,
     visible_ids: &HashSet<String>,
@@ -710,6 +713,8 @@ pub(crate) struct NotesUrlState {
     search: String,
     pub(crate) labels: Vec<LabelFilter>,
     pub(crate) invalid_labels: bool,
+    pub(crate) scope: api::NoteScope,
+    pub(crate) invalid_scope: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -786,11 +791,16 @@ fn default_notes_url_state() -> NotesUrlState {
         search: String::new(),
         labels: Vec::new(),
         invalid_labels: false,
+        scope: api::NoteScope::All,
+        invalid_scope: false,
     }
 }
 
 pub(crate) fn parse_notes_query(query: &str) -> NotesUrlState {
     let mut state = default_notes_url_state();
+    let mut scope = None;
+    let mut directory_id = None;
+    let mut recursive = None;
     for pair in query.trim_start_matches('?').split('&') {
         if pair.is_empty() {
             continue;
@@ -810,6 +820,9 @@ pub(crate) fn parse_notes_query(query: &str) -> NotesUrlState {
                 }
             }
             "search" => state.search = value,
+            "scope" => scope = Some(value),
+            "directory_id" => directory_id = Some(value),
+            "recursive" => recursive = Some(value),
             "labels" => match parse_label_filters(&value) {
                 Ok(filters) => state.labels.extend(filters),
                 Err(()) => {
@@ -820,15 +833,26 @@ pub(crate) fn parse_notes_query(query: &str) -> NotesUrlState {
             _ => {}
         }
     }
+    if let Some(scope) =
+        api::NoteScope::from_query(scope.as_deref(), directory_id, recursive.as_deref())
+    {
+        state.scope = scope;
+    } else {
+        state.invalid_scope = true;
+    }
     state
 }
 
 pub(crate) fn notes_query_params(state: &NotesUrlState) -> NotesQueryParams {
+    let (scope, directory_id, recursive) = state.scope.query_fields();
     NotesQueryParams {
         current: state.current.max(1),
         page_size: normalize_page_size(state.page_size),
         search: non_empty_param(&state.search),
         labels: api::label_filter_selector(&state.labels),
+        scope: scope.map(str::to_owned),
+        directory_id: directory_id.map(str::to_owned),
+        recursive,
     }
 }
 
@@ -985,6 +1009,12 @@ pub fn notes_page() -> Html {
     let query = use_state(String::new);
     let loading = use_state(|| true);
     let error = use_state(|| None::<String>);
+    let directory_action = use_state(|| None::<DirectoryAction>);
+    let directory_overview = use_state(|| None::<Rc<api::DirectoryOverview>>);
+    let directory_child_page = use_state_eq(|| None::<(String, usize)>);
+    let move_selection = use_state(|| None::<Vec<api::MoveNoteEntry>>);
+    let directory_notice = use_state(|| None::<(bool, String)>);
+    let directory_action_generation = use_mut_ref(|| 0_u64);
     // The note pending deletion (id, title) — drives the confirm modal.
     let delete_target = use_state(|| None::<(String, String, i64)>);
     let selected = use_reducer(SelectionState::default);
@@ -1032,8 +1062,15 @@ pub fn notes_page() -> Html {
         .unwrap_or_default();
     let url_state = parse_notes_query(&query_string);
     let notes_query = notes_query_params(&url_state);
+    let directory_offset = directory_child_page
+        .as_ref()
+        .filter(|(id, _)| Some(id.as_str()) == url_state.scope.directory_id())
+        .map_or(0, |(_, offset)| *offset);
     let batch_mutating = batch_label_ui.mutating || batch_delete_ui.mutating;
-    let batch_workflow_open = batch_label_ui.mode.is_some() || batch_delete_ui.open;
+    let batch_workflow_open = batch_label_ui.mode.is_some()
+        || batch_delete_ui.open
+        || directory_action.is_some()
+        || move_selection.is_some();
     let visible_targets = if let Some(hits) = &*results {
         let search_page = search_result_page(hits.len(), *page, *page_size, &notes_query);
         search_result_selection_targets(&hits[search_page.start..search_page.end])
@@ -1045,7 +1082,6 @@ pub fn notes_page() -> Html {
         .map(|target| target.id.clone())
         .collect::<HashSet<_>>();
     let selected_visible_count = selected_visible_count(&visible_targets, &selected);
-    let select_all_ref = use_node_ref();
 
     {
         let selected = selected.clone();
@@ -1056,22 +1092,6 @@ pub fn notes_page() -> Html {
                     selection_reconciliation_visible_ids(*loading, visible_ids)
                 {
                     selected.dispatch(SelectionAction::RetainVisible(visible_ids));
-                }
-                || ()
-            },
-        );
-    }
-
-    {
-        let select_all_ref = select_all_ref.clone();
-        use_effect_with(
-            (selected_visible_count, visible_ids.len()),
-            move |(selected_visible_count, visible_count)| {
-                if let Some(input) = select_all_ref.cast::<HtmlInputElement>() {
-                    input.set_indeterminate(select_all_is_indeterminate(
-                        *selected_visible_count,
-                        *visible_count,
-                    ));
                 }
                 || ()
             },
@@ -1167,34 +1187,19 @@ pub fn notes_page() -> Html {
         });
     }
 
-    let on_select_all = {
-        let selected = selected.clone();
-        let visible_ids = visible_ids.clone();
-        let batch_mutating = batch_mutating;
-        Callback::from(move |event: Event| {
-            if batch_mutating {
-                return;
-            }
-            let input: HtmlInputElement = event.target_unchecked_into();
-            if input.checked() {
-                selected.dispatch(SelectionAction::Replace(visible_ids.clone()));
-            } else {
-                selected.dispatch(SelectionAction::Clear);
-            }
-        })
-    };
-
     let on_selection_change = {
         let selected = selected.clone();
-        let batch_mutating = batch_mutating;
-        Callback::from(move |(id, selected_now): (String, bool)| {
+        let visible_ids = visible_ids.clone();
+        Callback::from(move |selection: GridSelection| {
             if batch_mutating {
                 return;
             }
-            selected.dispatch(SelectionAction::Toggle {
-                id,
-                selected: selected_now,
-            });
+            let visible_selection = selection
+                .row_ids
+                .into_iter()
+                .filter(|id| visible_ids.contains(id))
+                .collect();
+            selected.dispatch(SelectionAction::Replace(visible_selection));
         })
     };
 
@@ -1220,129 +1225,201 @@ pub fn notes_page() -> Html {
         let stale_revision_gate = stale_revision_gate.clone();
         let load_generation = load_generation.clone();
         let replace_notes_url = replace_notes_url.clone();
-        use_effect_with((url_state.clone(), *refresh_tick), move |(state, _)| {
-            let started_generation = {
-                let mut generation = load_generation.borrow_mut();
-                *generation = generation.saturating_add(1);
-                *generation
-            };
-            let state = state.clone();
-            let refresh_epoch = stale_revision_gate.refresh_epoch();
-            notes.set(Vec::new());
-            total_notes.set(0);
-            results.set(None);
-            query.set(state.search.clone());
-            page.set(state.current.saturating_sub(1));
-            page_size.set(state.page_size);
-            label_filters.set(state.labels.clone());
-            loading.set(true);
-            error.set(None);
-            if state.invalid_labels {
-                if notes_load_is_current(started_generation, *load_generation.borrow()) {
-                    loading.set(false);
-                    error.set(Some("Invalid label filter in URL.".to_string()));
-                    stale_revision_gate.dispatch(StaleRevisionGateAction::RefreshFinished {
-                        started_epoch: refresh_epoch,
-                        succeeded: false,
-                    });
-                }
-            } else {
-                let load_generation = load_generation.clone();
-                let replace_notes_url = replace_notes_url.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let search = state.search.trim().to_string();
-                    if search.is_empty() {
+        let directory_overview = directory_overview.clone();
+        let directory_child_page = directory_child_page.clone();
+        use_effect_with(
+            (url_state.clone(), *refresh_tick, directory_offset),
+            move |(state, _, directory_offset)| {
+                let started_generation = {
+                    let mut generation = load_generation.borrow_mut();
+                    *generation = generation.saturating_add(1);
+                    *generation
+                };
+                let state = state.clone();
+                let directory_offset = *directory_offset;
+                let refresh_epoch = stale_revision_gate.refresh_epoch();
+                notes.set(Vec::new());
+                total_notes.set(0);
+                results.set(None);
+                directory_overview.set(None);
+                query.set(state.search.clone());
+                page.set(state.current.saturating_sub(1));
+                page_size.set(state.page_size);
+                label_filters.set(state.labels.clone());
+                loading.set(true);
+                error.set(None);
+                if state.invalid_labels || state.invalid_scope {
+                    if notes_load_is_current(started_generation, *load_generation.borrow()) {
+                        loading.set(false);
+                        let message = if state.invalid_scope {
+                            "Invalid directory scope in URL. Choose a directory or a view from the sidebar."
+                        } else {
+                            "Invalid label filter in URL."
+                        };
+                        error.set(Some(message.to_owned()));
+                        stale_revision_gate.dispatch(StaleRevisionGateAction::RefreshFinished {
+                            started_epoch: refresh_epoch,
+                            succeeded: false,
+                        });
+                    }
+                } else {
+                    let load_generation = load_generation.clone();
+                    let replace_notes_url = replace_notes_url.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let search = state.search.trim().to_string();
                         let offset = state
                             .current
                             .saturating_sub(1)
                             .saturating_mul(state.page_size);
-                        match api::list_notes_page(&state.labels, state.page_size, offset).await {
-                            Ok(page) => {
-                                if notes_load_is_current(
-                                    started_generation,
-                                    *load_generation.borrow(),
-                                ) {
-                                    if let AuthoritativeLoadCompletion::Replace(state) =
-                                        authoritative_load_completion(&state, page.total)
-                                    {
-                                        replace_notes_url.emit(state);
+                        let use_overview_notes = search.is_empty() && state.labels.is_empty();
+                        let overview_notes = if let Some(id) = state.scope.directory_id() {
+                            let limit = if use_overview_notes {
+                                state.page_size
+                            } else {
+                                0
+                            };
+                            let response =
+                                api::get_directory(id, directory_offset, limit, offset).await;
+                            if !notes_load_is_current(started_generation, *load_generation.borrow())
+                            {
+                                return;
+                            }
+                            match response {
+                                Ok(mut overview) => {
+                                    let last = last_directory_page_offset(overview.directory_total);
+                                    if directory_offset > last {
+                                        directory_child_page.set(Some((id.to_owned(), last)));
                                         return;
                                     }
-                                    notes.set(page.notes);
-                                    total_notes.set(page.total);
-                                    stale_revision_gate.dispatch(
-                                        StaleRevisionGateAction::RefreshFinished {
-                                            started_epoch: refresh_epoch,
-                                            succeeded: true,
-                                        },
-                                    );
+                                    let page = use_overview_notes.then(|| api::NotesPage {
+                                        notes: std::mem::take(&mut overview.notes),
+                                        total: overview.active_note_count,
+                                    });
+                                    directory_overview.set(Some(Rc::new(overview)));
+                                    page
                                 }
-                            }
-                            Err(e) => {
-                                if notes_load_is_current(
-                                    started_generation,
-                                    *load_generation.borrow(),
-                                ) {
+                                Err(e) => {
+                                    error.set(Some(e.to_string()));
+                                    loading.set(false);
                                     stale_revision_gate.dispatch(
                                         StaleRevisionGateAction::RefreshFinished {
                                             started_epoch: refresh_epoch,
                                             succeeded: false,
                                         },
                                     );
-                                    error.set(Some(e));
+                                    return;
                                 }
                             }
-                        }
-                    } else {
-                        let limit = state
-                            .current
-                            .saturating_add(1)
-                            .saturating_mul(state.page_size)
-                            .max(state.page_size);
-                        match api::search_filtered(&search, limit, &state.labels).await {
-                            Ok(r) => {
-                                if notes_load_is_current(
-                                    started_generation,
-                                    *load_generation.borrow(),
-                                ) {
-                                    if let AuthoritativeLoadCompletion::Replace(state) =
-                                        authoritative_load_completion(&state, r.len())
-                                    {
-                                        replace_notes_url.emit(state);
-                                        return;
+                        } else {
+                            None
+                        };
+                        if search.is_empty() {
+                            let mut scope = state.scope.clone();
+                            if let api::NoteScope::Directory { recursive, .. } = &mut scope {
+                                *recursive = false;
+                            }
+                            let result = match overview_notes {
+                                Some(page) => Ok(page),
+                                None => {
+                                    api::list_notes_page(
+                                        &state.labels,
+                                        state.page_size,
+                                        offset,
+                                        &scope,
+                                    )
+                                    .await
+                                }
+                            };
+                            match result {
+                                Ok(page) => {
+                                    if notes_load_is_current(
+                                        started_generation,
+                                        *load_generation.borrow(),
+                                    ) {
+                                        if let AuthoritativeLoadCompletion::Replace(state) =
+                                            authoritative_load_completion(&state, page.total)
+                                        {
+                                            replace_notes_url.emit(state);
+                                            return;
+                                        }
+                                        notes.set(page.notes);
+                                        total_notes.set(page.total);
+                                        stale_revision_gate.dispatch(
+                                            StaleRevisionGateAction::RefreshFinished {
+                                                started_epoch: refresh_epoch,
+                                                succeeded: true,
+                                            },
+                                        );
                                     }
-                                    results.set(Some(r));
-                                    stale_revision_gate.dispatch(
-                                        StaleRevisionGateAction::RefreshFinished {
-                                            started_epoch: refresh_epoch,
-                                            succeeded: true,
-                                        },
-                                    );
+                                }
+                                Err(e) => {
+                                    if notes_load_is_current(
+                                        started_generation,
+                                        *load_generation.borrow(),
+                                    ) {
+                                        stale_revision_gate.dispatch(
+                                            StaleRevisionGateAction::RefreshFinished {
+                                                started_epoch: refresh_epoch,
+                                                succeeded: false,
+                                            },
+                                        );
+                                        error.set(Some(e));
+                                    }
                                 }
                             }
-                            Err(e) => {
-                                if notes_load_is_current(
-                                    started_generation,
-                                    *load_generation.borrow(),
-                                ) {
-                                    stale_revision_gate.dispatch(
-                                        StaleRevisionGateAction::RefreshFinished {
-                                            started_epoch: refresh_epoch,
-                                            succeeded: false,
-                                        },
-                                    );
-                                    error.set(Some(e));
+                        } else {
+                            let limit = state
+                                .current
+                                .saturating_add(1)
+                                .saturating_mul(state.page_size)
+                                .max(state.page_size);
+                            match api::search_filtered(&search, limit, &state.labels, &state.scope)
+                                .await
+                            {
+                                Ok(r) => {
+                                    if notes_load_is_current(
+                                        started_generation,
+                                        *load_generation.borrow(),
+                                    ) {
+                                        if let AuthoritativeLoadCompletion::Replace(state) =
+                                            authoritative_load_completion(&state, r.len())
+                                        {
+                                            replace_notes_url.emit(state);
+                                            return;
+                                        }
+                                        results.set(Some(r));
+                                        stale_revision_gate.dispatch(
+                                            StaleRevisionGateAction::RefreshFinished {
+                                                started_epoch: refresh_epoch,
+                                                succeeded: true,
+                                            },
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    if notes_load_is_current(
+                                        started_generation,
+                                        *load_generation.borrow(),
+                                    ) {
+                                        stale_revision_gate.dispatch(
+                                            StaleRevisionGateAction::RefreshFinished {
+                                                started_epoch: refresh_epoch,
+                                                succeeded: false,
+                                            },
+                                        );
+                                        error.set(Some(e));
+                                    }
                                 }
                             }
                         }
-                    }
-                    if notes_load_is_current(started_generation, *load_generation.borrow()) {
-                        loading.set(false);
-                    }
-                });
-            }
-            || ()
-        });
+                        if notes_load_is_current(started_generation, *load_generation.borrow()) {
+                            loading.set(false);
+                        }
+                    });
+                }
+                || ()
+            },
+        );
     }
 
     {
@@ -1360,6 +1437,156 @@ pub fn notes_page() -> Html {
     let reload = {
         let refresh_tick = refresh_tick.clone();
         Callback::from(move |_: ()| refresh_tick.set((*refresh_tick).saturating_add(1)))
+    };
+
+    {
+        let directory_action = directory_action.clone();
+        let move_selection = move_selection.clone();
+        let directory_action_generation = directory_action_generation.clone();
+        let directory_notice = directory_notice.clone();
+        let selected = selected.clone();
+        use_effect_with(
+            url_state
+                .scope
+                .directory_id()
+                .map(str::to_owned)
+                .or_else(|| (url_state.scope == api::NoteScope::Unfiled).then(String::new)),
+            move |_| {
+                *directory_action_generation.borrow_mut() += 1;
+                directory_action.set(None);
+                move_selection.set(None);
+                directory_notice.set(None);
+                selected.dispatch(SelectionAction::Clear);
+            },
+        );
+    }
+
+    let navigate_scope = {
+        let navigator = navigator.clone();
+        let url_state = url_state.clone();
+        Callback::from(move |scope: api::NoteScope| {
+            if let Some(navigator) = &navigator {
+                let mut next = url_state.clone();
+                next.current = 1;
+                next.scope = scope;
+                next.invalid_scope = false;
+                let _ = navigator.push_with_query(&Route::Notes, notes_query_params(&next));
+            }
+        })
+    };
+    let change_search_scope = {
+        let replace_notes_url = replace_notes_url.clone();
+        let url_state = url_state.clone();
+        Callback::from(move |event: Event| {
+            let mut next = url_state.clone();
+            if let api::NoteScope::Directory { recursive, .. } = &mut next.scope {
+                *recursive = event.target_unchecked_into::<HtmlInputElement>().checked();
+                next.current = 1;
+                replace_notes_url.emit(next);
+            }
+        })
+    };
+    let on_directory_page = {
+        let directory_child_page = directory_child_page.clone();
+        let id = url_state.scope.directory_id().map(str::to_owned);
+        Callback::from(move |offset| {
+            if let Some(id) = &id {
+                directory_child_page.set(Some((id.clone(), offset)));
+            }
+        })
+    };
+    let on_directory_action = {
+        let directory_action = directory_action.clone();
+        let directory_notice = directory_notice.clone();
+        Callback::from(move |action| {
+            directory_notice.set(None);
+            directory_action.set(Some(action));
+        })
+    };
+    let on_create_root_directory =
+        on_directory_action.reform(|_: MouseEvent| DirectoryAction::Create { parent_id: None });
+
+    let on_open_move = {
+        let move_selection = move_selection.clone();
+        let directory_notice = directory_notice.clone();
+        let entries = if let Some(hits) = &*results {
+            hits.iter()
+                .map(|note| (&note.id, note.location.placement_revision))
+                .collect::<Vec<_>>()
+        } else {
+            notes
+                .iter()
+                .map(|note| (&note.id, note.location.placement_revision))
+                .collect::<Vec<_>>()
+        }
+        .into_iter()
+        .filter(|(id, _)| visible_ids.contains(*id) && selected.contains(*id))
+        .map(|(id, revision)| api::MoveNoteEntry {
+            note_id: id.clone(),
+            expected_placement_revision: revision,
+        })
+        .collect::<Vec<_>>();
+        Callback::from(move |_| {
+            if !batch_workflow_open
+                && !batch_mutating
+                && !entries.is_empty()
+                && entries.len() <= 100
+            {
+                directory_notice.set(None);
+                move_selection.set(Some(entries.clone()));
+            }
+        })
+    };
+
+    let directory_dialogs = {
+        let generation = *directory_action_generation.borrow();
+        let on_finished = |success: &'static str, deleting: bool| {
+            let directory_action_generation = directory_action_generation.clone();
+            let component_alive = component_alive.clone();
+            let directory_action = directory_action.clone();
+            let directory_notice = directory_notice.clone();
+            let move_selection = move_selection.clone();
+            let reload = reload.clone();
+            let navigate_scope = navigate_scope.clone();
+            let selected = selected.clone();
+            let loading = loading.clone();
+            Callback::from(move |result: Result<(), api::DirectoryError>| {
+                if !*component_alive.borrow() || generation != *directory_action_generation.borrow()
+                {
+                    return;
+                }
+                directory_action.set(None);
+                move_selection.set(None);
+                selected.dispatch(SelectionAction::Clear);
+                loading.set(true);
+                if result.is_ok() && deleting {
+                    navigate_scope.emit(api::NoteScope::All);
+                } else {
+                    let stale = result.is_err();
+                    let message = if stale {
+                        "The directory or note placement changed. The latest state is loading. Review it before retrying."
+                    } else {
+                        success
+                    };
+                    directory_notice.set(Some((stale, message.to_owned())));
+                }
+                reload.emit(());
+            })
+        };
+        html! {
+            <>
+                if let Some(action) = &*directory_action {
+                    <DirectoryDialog action={action.clone()}
+                        on_close={{ let state = directory_action.clone(); Callback::from(move |_| state.set(None)) }}
+                        on_finished={on_finished("Directory saved.", matches!(action, DirectoryAction::Delete { .. }))} />
+                }
+                if let Some(entries) = &*move_selection {
+                    <MoveNotesDialog entries={entries.clone()}
+                        on_close={{ let state = move_selection.clone(); Callback::from(move |_| state.set(None)) }}
+                        on_finished={on_finished("Selected notes moved.", false)} />
+                }
+            </>
+        }
     };
 
     let on_open_batch_label = {
@@ -1423,6 +1650,7 @@ pub fn notes_page() -> Html {
         let label_filters = label_filters.clone();
         let page_size = page_size.clone();
         let replace_notes_url = replace_notes_url.clone();
+        let scope = url_state.scope.clone();
         Callback::from(move |e: SubmitEvent| {
             e.prevent_default();
             replace_notes_url.emit(NotesUrlState {
@@ -1431,6 +1659,8 @@ pub fn notes_page() -> Html {
                 search: (*query).trim().to_string(),
                 labels: (*label_filters).clone(),
                 invalid_labels: false,
+                scope: scope.clone(),
+                invalid_scope: false,
             });
         })
     };
@@ -1443,6 +1673,7 @@ pub fn notes_page() -> Html {
         let filter_value = filter_value.clone();
         let page_size = page_size.clone();
         let replace_notes_url = replace_notes_url.clone();
+        let scope = url_state.scope.clone();
         Callback::from(move |_| {
             query.set(String::new());
             label_filters.set(Vec::new());
@@ -1455,6 +1686,8 @@ pub fn notes_page() -> Html {
                 search: String::new(),
                 labels: Vec::new(),
                 invalid_labels: false,
+                scope: scope.clone(),
+                invalid_scope: false,
             });
         })
     };
@@ -1838,6 +2071,7 @@ pub fn notes_page() -> Html {
         let query = query.clone();
         let page_size = page_size.clone();
         let replace_notes_url = replace_notes_url.clone();
+        let scope = url_state.scope.clone();
         Callback::from(move |_: MouseEvent| {
             let Some(filter) = build_label_filter(&filter_key, &filter_operator, &filter_value)
             else {
@@ -1855,6 +2089,8 @@ pub fn notes_page() -> Html {
                 search: (*query).trim().to_string(),
                 labels: filters,
                 invalid_labels: false,
+                scope: scope.clone(),
+                invalid_scope: false,
             });
         })
     };
@@ -1864,6 +2100,7 @@ pub fn notes_page() -> Html {
         let query = query.clone();
         let page_size = page_size.clone();
         let replace_notes_url = replace_notes_url.clone();
+        let scope = url_state.scope.clone();
         Callback::from(move |(key, value): (String, String)| {
             let filters = quick_label_filters(&label_filters, &key, &value);
             if filters == *label_filters {
@@ -1876,6 +2113,8 @@ pub fn notes_page() -> Html {
                 search: (*query).trim().to_string(),
                 labels: filters,
                 invalid_labels: false,
+                scope: scope.clone(),
+                invalid_scope: false,
             });
         })
     };
@@ -1885,6 +2124,7 @@ pub fn notes_page() -> Html {
         let query = query.clone();
         let page_size = page_size.clone();
         let replace_notes_url = replace_notes_url.clone();
+        let scope = url_state.scope.clone();
         Callback::from(move |idx: usize| {
             let mut filters = (*label_filters).clone();
             if idx < filters.len() {
@@ -1896,6 +2136,8 @@ pub fn notes_page() -> Html {
                     search: (*query).trim().to_string(),
                     labels: filters,
                     invalid_labels: false,
+                    scope: scope.clone(),
+                    invalid_scope: false,
                 });
             }
         })
@@ -1924,8 +2166,27 @@ pub fn notes_page() -> Html {
 
     html! {
         <section class="stack">
+            <div class="notes-directory-layout" inert={batch_workflow_open}>
+            <DirectorySidebar scope={url_state.scope.clone()} navigate={navigate_scope.clone()}
+                refresh={*refresh_tick} on_create={on_create_root_directory} />
             <div class="notes-page-content" inert={batch_workflow_open} aria-busy={batch_mutating.to_string()}>
+            if let Some(overview) = directory_overview.as_ref().filter(|overview| Some(overview.directory.id.as_str()) == url_state.scope.directory_id()) {
+                <DirectoryIndex overview={overview.clone()} scope={url_state.scope.clone()}
+                    {directory_offset} on_page={on_directory_page} navigate={navigate_scope.clone()} on_action={on_directory_action} />
+            } else if url_state.scope == api::NoteScope::Unfiled {
+                <h2 class="directory-scope-title">{ "Unfiled" }</h2>
+            }
+            if !url_state.invalid_scope {
             <div class="search-panel">
+                <div class="directory-search-scope">
+                    <span>{ format!("Search in {}", scope_label(&url_state.scope).to_lowercase()) }</span>
+                    if let api::NoteScope::Directory { recursive, .. } = &url_state.scope {
+                        <label>
+                            <input type="checkbox" class="checkbox checkbox-sm" checked={*recursive} onchange={change_search_scope} />
+                            <span>{ "Include subdirectories" }</span>
+                        </label>
+                    }
+                </div>
                 <form class="search-bar" onsubmit={on_search}>
                     <input
                         class="input input-primary"
@@ -1954,9 +2215,16 @@ pub fn notes_page() -> Html {
                     on_remove_filter,
                 ) }
             </div>
+            }
 
             if let Some(err) = &*error {
                 <Alert variant={Some("error".to_string())}><span>{ err.clone() }</span></Alert>
+            }
+
+            if let Some((stale, message)) = &*directory_notice {
+                <Alert variant={Some(if *stale { "warning" } else { "success" }.to_string())}>
+                    <span role="status">{ message.clone() }</span>
+                </Alert>
             }
 
             if let Some(message) = &batch_label_ui.success {
@@ -1973,18 +2241,20 @@ pub fn notes_page() -> Html {
 
             if *loading {
                 <p class="loading">{ "Loading…" }</p>
-            } else {
+            } else if !url_state.invalid_scope {
                 if results.as_ref().is_some_and(|hits| !hits.is_empty()) || (results.is_none() && !notes.is_empty()) {
-                    { batch_toolbar(selected_visible_count, batch_mutating, batch_workflow_open, &notes_query, batch_toolbar_refs.clone(), on_open_batch_label, on_open_batch_delete) }
+                    { batch_toolbar(selected_visible_count, batch_mutating, batch_workflow_open, &notes_query, batch_toolbar_refs.clone(), on_open_batch_label, on_open_batch_delete, on_open_move) }
                 }
                 if let Some(hits) = &*results {
-                    { search_results_view(hits, &page, &page_size, &selected, &select_all_ref, on_select_all.clone(), on_selection_change.clone(), batch_mutating, &delete_target, &notes_query, on_quick_add_filter.clone(), on_page_change.clone(), on_page_size_change.clone(), on_refresh.clone()) }
+                    { search_results_view(hits, &page, &page_size, &selected, on_selection_change.clone(), batch_mutating, &delete_target, &notes_query, on_quick_add_filter.clone(), on_page_change.clone(), on_page_size_change.clone(), on_refresh.clone()) }
                 } else {
-                    { list_view(&notes, *total_notes, &page, &page_size, &selected, &select_all_ref, on_select_all, on_selection_change, batch_mutating, &delete_target, &notes_query, on_quick_add_filter, on_page_change, on_page_size_change, on_refresh) }
+                    { list_view(&notes, *total_notes, &page, &page_size, &selected, on_selection_change, batch_mutating, &delete_target, &notes_query, on_quick_add_filter, on_page_change, on_page_size_change, on_refresh) }
                 }
             }
 
             </div>
+            </div>
+            { directory_dialogs }
             { batch_label_modal }
             { batch_delete_modal }
             { delete_modal }
@@ -2121,9 +2391,7 @@ fn list_view(
     page: &UseStateHandle<usize>,
     page_size: &UseStateHandle<usize>,
     selected: &UseReducerHandle<SelectionState>,
-    select_all_ref: &NodeRef,
-    on_select_all: Callback<Event>,
-    on_selection_change: Callback<(String, bool)>,
+    on_selection_change: Callback<GridSelection>,
     selection_disabled: bool,
     delete_target: &UseStateHandle<Option<(String, String, i64)>>,
     notes_query: &NotesQueryParams,
@@ -2136,28 +2404,36 @@ fn list_view(
         let delete_target = delete_target.clone();
         Callback::from(move |target| delete_target.set(Some(target)))
     };
-    if total == 0 {
-        return note_table(
-            notes,
-            &**selected,
-            select_all_ref,
-            on_select_all,
+    let grid = if notes.is_empty() {
+        html! {
+            <div class="empty">
+                <p>{ "No notes yet." }</p>
+                <Link<Route, NotesQueryParams> to={Route::NewNote} query={Some(notes_query.clone())} classes={classes!("btn", "btn-primary")}>
+                    { "Write your first note" }
+                </Link<Route, NotesQueryParams>>
+            </div>
+        }
+    } else {
+        notes_grid(
+            notes.iter().map(NoteGridRecord::from),
+            false,
+            selected,
             on_selection_change,
             selection_disabled,
             notes_query,
             on_delete_target,
             on_quick_add_filter,
-        );
-    }
+        )
+    };
     let per_page = **page_size;
     let total_pages = total.div_ceil(per_page);
-    let current = (**page).min(total_pages - 1);
+    let current = (**page).min(total_pages.saturating_sub(1));
     let start = current * per_page;
     let end = (start + notes.len()).min(total);
 
     html! {
         <>
-            { note_table(notes, &**selected, select_all_ref, on_select_all, on_selection_change, selection_disabled, notes_query, on_delete_target, on_quick_add_filter) }
+            { grid }
             { pagination_bar(current, total_pages, total, start, end, **page_size, on_page_change, on_page_size_change, on_refresh) }
         </>
     }
@@ -2238,85 +2514,118 @@ fn pagination_bar(
     }
 }
 
-fn note_table(
-    notes: &[NoteSummary],
+struct NoteGridRecord {
+    id: String,
+    title: String,
+    revision: i64,
+    score: Option<f32>,
+    labels: Vec<(String, String)>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl From<&NoteSummary> for NoteGridRecord {
+    fn from(note: &NoteSummary) -> Self {
+        Self {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            revision: note.revision,
+            score: None,
+            labels: note.labels.clone(),
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+        }
+    }
+}
+
+impl From<&SearchResultSummary> for NoteGridRecord {
+    fn from(note: &SearchResultSummary) -> Self {
+        Self {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            revision: note.revision,
+            score: Some(note.score),
+            labels: note.labels.clone(),
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+        }
+    }
+}
+
+fn note_grid_columns(show_score: bool) -> Vec<GridColumn> {
+    let mut columns = Vec::new();
+    if show_score {
+        let mut score = GridColumn::new("score", "Score", GridValueType::Number);
+        score.width = Some(88.);
+        columns.push(score);
+    }
+
+    let mut title = GridColumn::new("title", "Title", GridValueType::Text);
+    title.min_width = Some(240.);
+    title.hideable = Some(false);
+    let mut labels = GridColumn::new("labels", "Labels", GridValueType::Text);
+    labels.min_width = Some(208.);
+    labels.max_width = Some(416.);
+    let mut created = GridColumn::new("created", "Created", GridValueType::Text);
+    created.width = Some(152.);
+    let mut updated = GridColumn::new("updated", "Updated", GridValueType::Text);
+    updated.width = Some(152.);
+    let mut actions = GridColumn::new("actions", "Actions", GridValueType::Text);
+    actions.width = Some(132.);
+    actions.pin = Some(GridPin::Right);
+    actions.hideable = Some(false);
+
+    columns.extend([title, labels, created, updated, actions]);
+    columns
+}
+
+fn notes_grid(
+    notes: impl Iterator<Item = NoteGridRecord>,
+    show_score: bool,
     selected: &HashSet<String>,
-    select_all_ref: &NodeRef,
-    on_select_all: Callback<Event>,
-    on_selection_change: Callback<(String, bool)>,
+    on_selection_change: Callback<GridSelection>,
     selection_disabled: bool,
     notes_query: &NotesQueryParams,
     on_delete_target: Callback<(String, String, i64)>,
     on_quick_add_filter: Callback<(String, String)>,
 ) -> Html {
-    if notes.is_empty() {
-        return html! {
-            <div class="empty">
-                <p>{ "No notes yet." }</p>
-                <Link<Route, NotesQueryParams> to={Route::NewNote} query={Some(notes_query.clone())} classes={classes!("btn", "btn-primary")}>
-                    { "Write your first note" }
-                </Link<Route, NotesQueryParams>>
-            </div>
-        };
-    }
-    let all_selected = !notes.is_empty() && notes.iter().all(|note| selected.contains(&note.id));
-    html! {
-        <div class="table-scroll">
-            <table class="table note-table">
-                { note_table_head(false, all_selected, select_all_ref, on_select_all, selection_disabled) }
-                <tbody>
-                    { for notes.iter().map(|note| note_row(
-                        &note.id,
-                        &note.title,
-                        note.revision,
-                        None,
-                        &note.labels,
-                        note.created_at,
-                        note.updated_at,
-                        selected.contains(&note.id),
-                        on_selection_change.clone(),
-                        selection_disabled,
-                        notes_query,
-                        on_delete_target.clone(),
-                        on_quick_add_filter.clone(),
-                    )) }
-                </tbody>
-            </table>
-        </div>
-    }
-}
+    let mut records = HashMap::new();
+    let rows = notes
+        .map(|note| {
+            let id = note.id.clone();
+            records.insert(id.clone(), note);
+            GridRow {
+                id,
+                values: Default::default(),
+            }
+        })
+        .collect();
+    let mut row_ids: Vec<_> = selected
+        .iter()
+        .filter(|id| records.contains_key(*id))
+        .cloned()
+        .collect();
+    row_ids.sort_unstable();
+    let notes_query = notes_query.clone();
+    let render_cell = Callback::from(move |(id, column): (String, String)| {
+        records.get(&id).map_or_else(Html::default, |note| {
+            note_grid_cell(
+                note,
+                &column,
+                selection_disabled,
+                &notes_query,
+                &on_delete_target,
+                &on_quick_add_filter,
+            )
+        })
+    });
 
-fn note_table_head(
-    show_score: bool,
-    all_selected: bool,
-    select_all_ref: &NodeRef,
-    on_select_all: Callback<Event>,
-    selection_disabled: bool,
-) -> Html {
     html! {
-        <thead>
-            <tr>
-                <th class="col-select">
-                    <input
-                        ref={select_all_ref.clone()}
-                        type="checkbox"
-                        class="checkbox checkbox-primary"
-                        checked={all_selected}
-                        disabled={selection_disabled}
-                        onchange={on_select_all}
-                        aria-label="Select all visible notes"
-                    />
-                </th>
-                if show_score {
-                    <th class="col-score">{ "Score" }</th>
-                }
-                <th class="col-title">{ "Title" }</th>
-                <th>{ "Labels" }</th>
-                <th class="col-time">{ "Created" }</th>
-                <th class="col-time">{ "Updated" }</th>
-                <th class="col-actions">{ "Actions" }</th>
-            </tr>
-        </thead>
+        <div class="notes-grid" inert={selection_disabled}>
+            <DataGrid grid_id="notes" columns={Rc::new(note_grid_columns(show_score))}
+                rows={Rc::new(rows)} selection={GridSelection { row_ids }}
+                on_selection={on_selection_change} pagination={false} {render_cell} />
+        </div>
     }
 }
 
@@ -2375,91 +2684,71 @@ fn emit_quick_label(on_quick_add_filter: &Callback<(String, String)>, key: &str,
     on_quick_add_filter.emit((key.to_string(), value.to_string()));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn note_row(
-    id: &str,
-    title: &str,
-    revision: i64,
-    score: Option<f32>,
-    labels: &[(String, String)],
-    created_at: i64,
-    updated_at: i64,
-    selected: bool,
-    on_selection_change: Callback<(String, bool)>,
+fn note_grid_cell(
+    note: &NoteGridRecord,
+    column: &str,
     selection_disabled: bool,
     notes_query: &NotesQueryParams,
-    on_delete_target: Callback<(String, String, i64)>,
-    on_quick_add_filter: Callback<(String, String)>,
+    on_delete_target: &Callback<(String, String, i64)>,
+    on_quick_add_filter: &Callback<(String, String)>,
 ) -> Html {
-    let id = id.to_string();
-    let title = title.to_string();
-    let links = note_row_links(&id, &title, notes_query);
-    let NoteRowLinks {
-        title: title_link,
-        view: view_link,
-        edit: edit_link,
-    } = links;
-    let on_remove = {
-        let id = id.clone();
-        let title = title.clone();
-        Callback::from(move |_| {
-            if !selection_disabled {
-                emit_delete_target(&on_delete_target, &id, &title, revision);
-            }
-        })
-    };
-    let on_select = {
-        let id = id.clone();
-        Callback::from(move |event: Event| {
-            if selection_disabled {
-                return;
-            }
-            let input: HtmlInputElement = event.target_unchecked_into();
-            on_selection_change.emit((id.clone(), input.checked()));
-        })
-    };
-    html! {
-        <tr key={id.clone()}>
-            <td class="col-select">
-                <input
-                    type="checkbox"
-                    class="checkbox checkbox-primary"
-                    checked={selected}
-                    disabled={selection_disabled}
-                    onchange={on_select}
-                    aria-label={format!("Select {title}")}
-                />
-            </td>
-            if let Some(score) = score {
-                <td class="col-score">{ format!("{score:.4}") }</td>
-            }
-            <td class="col-title">
-                <Link<Route, NotesQueryParams> ..title_link />
-            </td>
-            <td>
-                <div class="applied-labels">
-                    { for labels.iter().map(|(key, value)| {
-                        label_chip(key, value, on_quick_add_filter.clone())
-                    }) }
-                </div>
-            </td>
-            <td class="col-time">{ format_timestamp(created_at) }</td>
-            <td class="col-time">{ format_timestamp(updated_at) }</td>
-            <td class="col-actions">
+    match column {
+        "title" => {
+            let link = note_row_links(&note.id, &note.title, notes_query).title;
+            html! { <Link<Route, NotesQueryParams> ..link /> }
+        }
+        "labels" => html! {
+            <div class="applied-labels">
+                { for note.labels.iter().enumerate().map(|(index, (key, value))| {
+                    label_chip(
+                        format!("note-label-{}-{index}", note.id),
+                        key,
+                        value,
+                        on_quick_add_filter.clone(),
+                    )
+                }) }
+            </div>
+        },
+        "created" => html! { { format_timestamp(note.created_at) } },
+        "updated" => html! { { format_timestamp(note.updated_at) } },
+        "score" => note
+            .score
+            .map_or_else(Html::default, |score| html! { { format!("{score:.4}") } }),
+        "actions" => {
+            let NoteRowLinks { view, edit, .. } =
+                note_row_links(&note.id, &note.title, notes_query);
+            let on_remove = {
+                let id = note.id.clone();
+                let title = note.title.clone();
+                let revision = note.revision;
+                let on_delete_target = on_delete_target.clone();
+                Callback::from(move |_| {
+                    if !selection_disabled {
+                        emit_delete_target(&on_delete_target, &id, &title, revision);
+                    }
+                })
+            };
+            html! {
                 <div class="row-actions">
-                    <Link<Route, NotesQueryParams> ..view_link />
-                    <Link<Route, NotesQueryParams> ..edit_link />
+                    <Link<Route, NotesQueryParams> ..view />
+                    <Link<Route, NotesQueryParams> ..edit />
                     <button type="button" class="btn btn-ghost btn-icon icon-danger"
                         disabled={selection_disabled} onclick={on_remove}>
                         { icons::trash() }<span class="sr-only">{ "Remove" }</span>
                     </button>
                 </div>
-            </td>
-        </tr>
+            }
+        }
+        _ => Html::default(),
     }
 }
 
-fn label_chip(key: &str, value: &str, on_quick_add_filter: Callback<(String, String)>) -> Html {
+fn label_chip(
+    tooltip_id: String,
+    key: &str,
+    value: &str,
+    on_quick_add_filter: Callback<(String, String)>,
+) -> Html {
     let label = format!("{key}: {value}");
     let title = format!("Filter by {label}");
     let on_click = {
@@ -2469,20 +2758,19 @@ fn label_chip(key: &str, value: &str, on_quick_add_filter: Callback<(String, Str
             emit_quick_label(&on_quick_add_filter, &key, &value);
         })
     };
-    // TODO(upstream): duskmoon-dev/yew-duskmoon-ui#10
-    // WORKAROUND(upstream): duskmoon-dev/yew-duskmoon-ui#10 renders a native action trigger
-    // until Popover supports consumer click handlers and ARIA customization.
     html! {
-        <div class="tooltip tooltip-primary tooltip-bottom tooltip-rich note-label-tooltip note-label-filter-action">
-            <button
-                type="button"
-                class="chip chip-primary note-label-chip"
-                aria-label={title}
+        <div class="note-label-filter-action">
+            <Button
+                native_type={NativeButtonType::Button}
+                classes={classes!("chip", "chip-primary", "note-label-chip")}
+                aria_label={title}
+                tooltip_id={tooltip_id.clone()}
                 onclick={on_click}
             >
-                { label }
-            </button>
-            <div class="tooltip-content" role="tooltip">
+                <>{ label }</>
+            </Button>
+            <Tooltip id={tooltip_id} class={classes!("note-label-tooltip")} color={Color::Primary}
+                placement={TooltipPlacement::Bottom} content={TooltipContent::Rich} interactive={true}>
                 <dl class="note-label-popover-body">
                     <div class="note-label-popover-row">
                         <dt>{ "name" }</dt>
@@ -2493,7 +2781,7 @@ fn label_chip(key: &str, value: &str, on_quick_add_filter: Callback<(String, Str
                         <dd>{ value.to_string() }</dd>
                     </div>
                 </dl>
-            </div>
+            </Tooltip>
         </div>
     }
 }
@@ -2503,9 +2791,7 @@ fn search_results_view(
     page: &UseStateHandle<usize>,
     page_size: &UseStateHandle<usize>,
     selected: &UseReducerHandle<SelectionState>,
-    select_all_ref: &NodeRef,
-    on_select_all: Callback<Event>,
-    on_selection_change: Callback<(String, bool)>,
+    on_selection_change: Callback<GridSelection>,
     selection_disabled: bool,
     delete_target: &UseStateHandle<Option<(String, String, i64)>>,
     notes_query: &NotesQueryParams,
@@ -2525,7 +2811,7 @@ fn search_results_view(
     };
     html! {
         <>
-            { search_result_table(&hits[search_page.start..search_page.end], &**selected, select_all_ref, on_select_all, on_selection_change, selection_disabled, &search_page.notes_query, on_delete_target, on_quick_add_filter) }
+            { notes_grid(hits[search_page.start..search_page.end].iter().map(NoteGridRecord::from), true, selected, on_selection_change, selection_disabled, &search_page.notes_query, on_delete_target, on_quick_add_filter) }
             { pagination_bar(search_page.current, search_page.total_pages, total, search_page.start, search_page.end, **page_size, on_page_change, on_page_size_change, on_refresh) }
         </>
     }
@@ -2560,44 +2846,6 @@ fn search_result_page(
     }
 }
 
-fn search_result_table(
-    hits: &[SearchResultSummary],
-    selected: &HashSet<String>,
-    select_all_ref: &NodeRef,
-    on_select_all: Callback<Event>,
-    on_selection_change: Callback<(String, bool)>,
-    selection_disabled: bool,
-    notes_query: &NotesQueryParams,
-    on_delete_target: Callback<(String, String, i64)>,
-    on_quick_add_filter: Callback<(String, String)>,
-) -> Html {
-    let all_selected = !hits.is_empty() && hits.iter().all(|hit| selected.contains(&hit.id));
-    html! {
-        <div class="table-scroll">
-            <table class="table note-table search-result-table">
-                { note_table_head(true, all_selected, select_all_ref, on_select_all, selection_disabled) }
-                <tbody>
-                    { for hits.iter().map(|result| note_row(
-                        &result.id,
-                        &result.title,
-                        result.revision,
-                        Some(result.score),
-                        &result.labels,
-                        result.created_at,
-                        result.updated_at,
-                        selected.contains(&result.id),
-                        on_selection_change.clone(),
-                        selection_disabled,
-                        notes_query,
-                        on_delete_target.clone(),
-                        on_quick_add_filter.clone(),
-                    )) }
-                </tbody>
-            </table>
-        </div>
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2605,6 +2853,28 @@ mod tests {
     use std::collections::HashSet;
     use std::rc::Rc;
     use yew::virtual_dom::VNode;
+
+    #[test]
+    fn directory_navigation_round_trips_with_search_filters_and_pagination() {
+        let directory_id = "2e6ad54b-5e4a-4b06-bec8-ccc4d2d50b25";
+        let state = parse_notes_query(&format!(
+            "scope=directory&directory_id={directory_id}&recursive=true&search=release&labels=status%3Dready&current=3"
+        ));
+        let query = notes_query_params(&state);
+        assert_eq!(query.scope.as_deref(), Some("directory"));
+        assert_eq!(query.directory_id.as_deref(), Some(directory_id));
+        assert_eq!(query.recursive, Some(true));
+        assert_eq!(query.search.as_deref(), Some("release"));
+        assert_eq!(query.labels.as_deref(), Some("status=ready"));
+        assert_eq!(query.current, 3);
+        assert_eq!(
+            notes_query_params(&parse_notes_query("scope=unfiled"))
+                .scope
+                .as_deref(),
+            Some("unfiled")
+        );
+        assert_eq!(notes_query_params(&parse_notes_query("")).scope, None);
+    }
 
     fn attribute<'a>(node: &'a VNode, name: &str) -> Option<&'a str> {
         let VNode::VTag(tag) = node else {
@@ -2653,15 +2923,6 @@ mod tests {
         children
     }
 
-    fn only_child_with_tag<'a>(node: &'a VNode, tag_name: &str) -> &'a VNode {
-        let matches = rendered_children(node)
-            .into_iter()
-            .filter(|child| matches!(child, VNode::VTag(tag) if tag.tag() == tag_name))
-            .collect::<Vec<_>>();
-        assert_eq!(matches.len(), 1, "expected one {tag_name} child");
-        matches[0]
-    }
-
     fn descendants_with_tag<'a>(node: &'a VNode, tag_name: &str) -> Vec<&'a VNode> {
         fn visit<'a>(node: &'a VNode, tag_name: &str, matches: &mut Vec<&'a VNode>) {
             if matches!(node, VNode::VTag(tag) if tag.tag() == tag_name) {
@@ -2688,16 +2949,13 @@ mod tests {
     }
 
     #[test]
-    fn selection_reducer_replaces_toggles_clears_and_retains_visible_ids() {
+    fn selection_reducer_replaces_clears_and_retains_visible_ids() {
         let state =
             Rc::new(SelectionState::default()).reduce(SelectionAction::Replace(HashSet::from([
                 "first".to_string(),
+                "second".to_string(),
                 "hidden".to_string(),
             ])));
-        let state = state.reduce(SelectionAction::Toggle {
-            id: "second".to_string(),
-            selected: true,
-        });
         let state = state.reduce(SelectionAction::RetainVisible(HashSet::from([
             "first".to_string(),
             "second".to_string(),
@@ -2759,6 +3017,8 @@ mod tests {
             search: "needle".into(),
             labels: Vec::new(),
             invalid_labels: false,
+            scope: api::NoteScope::All,
+            invalid_scope: false,
         };
 
         assert_eq!(
@@ -3043,6 +3303,8 @@ mod tests {
                 value: "agent-note".into(),
             }],
             invalid_labels: false,
+            scope: api::NoteScope::All,
+            invalid_scope: false,
         };
         assert_eq!(
             batch_delete_completion_decision(true, 8, 8, &state, 2, 21, 1),
@@ -3066,13 +3328,14 @@ mod tests {
     }
 
     #[test]
-    fn batch_toolbar_reports_selection_and_only_enables_its_four_actions_when_idle() {
+    fn batch_toolbar_reports_selection_and_only_enables_its_five_actions_when_idle() {
         let empty = batch_toolbar(
             0,
             false,
             false,
             &notes_query_params(&default_notes_url_state()),
             BatchLabelToolbarRefs::default(),
+            Callback::noop(),
             Callback::noop(),
             Callback::noop(),
         );
@@ -3089,14 +3352,15 @@ mod tests {
                 "Add label",
                 "Update label",
                 "Remove label",
+                "Move selected",
                 "Delete selected"
             ]
         );
-        assert_eq!(empty_actions.len(), 5);
-        assert!(empty_actions[..4]
+        assert_eq!(empty_actions.len(), 6);
+        assert!(empty_actions[..5]
             .iter()
             .all(|button| attribute(button, "disabled").is_some()));
-        assert!(matches!(empty_actions[4], VNode::VComp(_)));
+        assert!(matches!(empty_actions[5], VNode::VComp(_)));
 
         let selected = batch_toolbar(
             2,
@@ -3106,12 +3370,13 @@ mod tests {
             BatchLabelToolbarRefs::default(),
             Callback::noop(),
             Callback::noop(),
+            Callback::noop(),
         );
         let selected_actions = rendered_children(rendered_children(&selected)[1]);
-        assert!(selected_actions[..4]
+        assert!(selected_actions[..5]
             .iter()
             .all(|button| attribute(button, "disabled").is_none()));
-        assert!(matches!(selected_actions[4], VNode::VComp(_)));
+        assert!(matches!(selected_actions[5], VNode::VComp(_)));
 
         let mutating = batch_toolbar(
             2,
@@ -3121,15 +3386,16 @@ mod tests {
             BatchLabelToolbarRefs::default(),
             Callback::noop(),
             Callback::noop(),
+            Callback::noop(),
         );
         let mutating_actions = rendered_children(rendered_children(&mutating)[1]);
-        assert!(mutating_actions[..4]
+        assert!(mutating_actions[..5]
             .iter()
             .all(|button| attribute(button, "disabled").is_some()));
-        assert!(attribute(selected_actions[3], "class")
+        assert!(attribute(selected_actions[4], "class")
             .expect("delete class")
             .contains("btn-error"));
-        assert!(matches!(mutating_actions[4], VNode::VComp(_)));
+        assert!(matches!(mutating_actions[5], VNode::VComp(_)));
     }
 
     #[test]
@@ -3499,10 +3765,10 @@ mod tests {
     fn empty_state_new_note_link_carries_current_label_query() {
         let source = include_str!("notes.rs");
         let empty_state = source
-            .split("fn note_table(")
+            .split("let grid = if notes.is_empty()")
             .nth(1)
-            .expect("note table")
-            .split("let all_selected")
+            .expect("note grid empty branch")
+            .split("} else {")
             .next()
             .expect("empty state");
 
@@ -3522,6 +3788,8 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             revision: 8,
+            location: api::NoteLocation::default(),
+            breadcrumbs: Vec::new(),
         }];
         assert_eq!(
             note_selection_targets(&notes),
@@ -3537,6 +3805,7 @@ mod tests {
                 labels: vec![],
                 created_at: 0,
                 updated_at: 0,
+                location: api::NoteLocation::default(),
             })
             .collect::<Vec<_>>();
         let page = search_result_page(
@@ -3548,6 +3817,7 @@ mod tests {
                 page_size: 2,
                 search: Some("hit".into()),
                 labels: None,
+                ..NotesQueryParams::default()
             },
         );
 
@@ -3561,167 +3831,29 @@ mod tests {
     }
 
     #[test]
-    fn select_all_indeterminate_only_for_a_partial_visible_selection() {
-        assert!(!select_all_is_indeterminate(0, 3));
-        assert!(select_all_is_indeterminate(1, 3));
-        assert!(!select_all_is_indeterminate(3, 3));
-        assert!(!select_all_is_indeterminate(1, 0));
-    }
-
-    #[test]
-    fn normal_note_table_renders_select_column_before_existing_note_columns() {
-        let query = NotesQueryParams {
-            current: 1,
-            page_size: 10,
-            search: None,
-            labels: None,
+    fn grid_columns_include_score_only_for_search() {
+        let fields = |show_score| {
+            note_grid_columns(show_score)
+                .into_iter()
+                .map(|column| column.id)
+                .collect::<Vec<_>>()
         };
-        let notes = vec![NoteSummary {
-            id: "note-1".into(),
-            title: "Normal note".into(),
-            content: String::new(),
-            attachments: vec![],
-            labels: vec![("project".into(), "agent-note".into())],
-            created_at: 1_700_000_000,
-            updated_at: 1_700_000_060,
-            revision: 4,
-        }];
-        let table_wrapper = note_table(
-            &notes,
-            &HashSet::from(["note-1".to_string()]),
-            &NodeRef::default(),
-            Callback::noop(),
-            Callback::noop(),
-            false,
-            &query,
-            Callback::noop(),
-            Callback::noop(),
-        );
-        let table = only_child_with_tag(&table_wrapper, "table");
-        let header_row = only_child_with_tag(only_child_with_tag(table, "thead"), "tr");
-        let headers = rendered_children(header_row)
-            .into_iter()
-            .filter(|child| matches!(child, VNode::VTag(tag) if tag.tag() == "th"))
-            .collect::<Vec<_>>();
-        assert_eq!(headers.len(), 6);
-        assert_eq!(attribute(headers[0], "class"), Some("col-select"));
-        let select_all = only_child_with_tag(headers[0], "input");
         assert_eq!(
-            attribute(select_all, "aria-label"),
-            Some("Select all visible notes")
-        );
-        assert!(format!("{select_all:?}").contains("checked: Some(true)"));
-        assert_eq!(
-            headers[1..]
-                .iter()
-                .flat_map(|header| visible_text(header))
-                .collect::<Vec<_>>(),
-            ["Title", "Labels", "Created", "Updated", "Actions"]
-        );
-
-        let row = only_child_with_tag(only_child_with_tag(table, "tbody"), "tr");
-        let cells = rendered_children(row)
-            .into_iter()
-            .filter(|child| matches!(child, VNode::VTag(tag) if tag.tag() == "td"))
-            .collect::<Vec<_>>();
-        assert_eq!(cells.len(), 6);
-        assert_eq!(attribute(cells[0], "class"), Some("col-select"));
-        let select_row = only_child_with_tag(cells[0], "input");
-        assert_eq!(
-            attribute(select_row, "class"),
-            Some("checkbox checkbox-primary")
+            fields(false),
+            ["title", "labels", "created", "updated", "actions"]
         );
         assert_eq!(
-            attribute(select_row, "aria-label"),
-            Some("Select Normal note")
+            fields(true),
+            ["score", "title", "labels", "created", "updated", "actions"]
         );
-        assert!(format!("{select_row:?}").contains("checked: Some(true)"));
-        assert_eq!(attribute(cells[1], "class"), Some("col-title"));
-        let actions = only_child_with_tag(cells[5], "div");
-        assert_eq!(element_children(actions).len(), 3);
-        assert_eq!(visible_text(element_children(actions)[2]), ["Remove"]);
-    }
-
-    #[test]
-    fn batch_mutation_locks_table_checkboxes_and_per_row_remove() {
-        let query = NotesQueryParams {
-            current: 1,
-            page_size: 10,
-            search: None,
-            labels: None,
-        };
-        let row = note_row(
-            "note-1",
-            "Locked note",
-            4,
-            None,
-            &[],
-            0,
-            0,
-            false,
-            Callback::noop(),
-            true,
-            &query,
-            Callback::noop(),
-            Callback::noop(),
-        );
-        let cells = rendered_children(&row);
-        let checkbox = only_child_with_tag(cells[0], "input");
-        assert_eq!(attribute(checkbox, "disabled"), Some("disabled"));
-        let actions = only_child_with_tag(cells[5], "div");
-        assert_eq!(
-            attribute(element_children(actions)[2], "disabled"),
-            Some("disabled")
-        );
-    }
-
-    #[test]
-    fn label_chip_uses_tooltip_container_without_popover_positioning() {
-        let chip = label_chip("operation", "home/dgx-spark", Callback::noop());
-        let classes = attribute(&chip, "class").expect("label wrapper should have classes");
-
-        assert!(classes.split_whitespace().any(|class| class == "tooltip"));
-        assert!(!classes.split_whitespace().any(|class| class == "popover"));
-    }
-
-    #[test]
-    fn label_chip_does_not_render_a_duplicate_native_title_tooltip() {
-        let chip = label_chip("operation", "home/dgx-spark", Callback::noop());
-        let button = element_children(&chip)
-            .into_iter()
-            .find(|child| matches!(child, VNode::VTag(tag) if tag.tag() == "button"))
-            .expect("label wrapper should contain a button");
-
-        assert_eq!(attribute(button, "title"), None);
     }
 
     #[test]
     fn label_tooltip_keeps_rich_details_at_a_readable_width() {
         let app_css = include_str!("../../app.css");
 
-        assert!(app_css.contains(
-            ".note-label-tooltip .tooltip-content {\n    min-width: min(12rem, calc(100vw - 2rem));"
-        ));
-    }
-
-    #[test]
-    fn note_table_scroll_contains_layout_while_preserving_horizontal_overflow() {
-        let app_css = include_str!("../../app.css");
-        let table_scroll_rule = app_css
-            .split_once(".table-scroll {")
-            .and_then(|(_, remainder)| remainder.split_once('}'))
-            .map(|(rule, _)| rule)
-            .expect("table-scroll CSS rule should exist");
-
-        assert!(table_scroll_rule.contains("overflow-x: auto;"));
-        assert!(table_scroll_rule.contains("contain: layout;"));
-    }
-
-    #[test]
-    fn note_table_reserves_space_for_label_actions() {
-        let app_css = include_str!("../../app.css");
-
-        assert!(app_css.contains(".note-table {\n    width: 100%;\n    min-width: 60rem;"));
+        assert!(app_css
+            .contains(".note-label-tooltip {\n    min-width: min(12rem, calc(100vw - 2rem));"));
     }
 
     #[test]
@@ -3739,124 +3871,42 @@ mod tests {
     }
 
     #[test]
-    fn search_result_table_renders_select_then_score_with_normal_note_row_content() {
-        let query = NotesQueryParams {
-            current: 2,
-            page_size: 30,
-            search: Some("match".into()),
-            labels: Some("~project==agent-note".into()),
+    fn search_grid_cells_keep_score_timestamps_labels_and_actions() {
+        let record = NoteGridRecord::from(&SearchResultSummary {
+            id: "note-1".into(),
+            title: "Matched note".into(),
+            revision: 4,
+            score: 0.12345,
+            labels: vec![("project".into(), "agent-note".into())],
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_060,
+            location: api::NoteLocation::default(),
+        });
+        let query = NotesQueryParams::default();
+        let cell = |column| {
+            note_grid_cell(
+                &record,
+                column,
+                true,
+                &query,
+                &Callback::noop(),
+                &Callback::noop(),
+            )
         };
-        let table_wrapper = search_result_table(
-            &[SearchResultSummary {
-                id: "note-1".into(),
-                title: "Matched note".into(),
-                revision: 4,
-                score: 0.12345,
-                labels: vec![("project".into(), "agent-note".into())],
-                created_at: 1_700_000_000,
-                updated_at: 1_700_000_060,
-            }],
-            &HashSet::from(["note-1".to_string()]),
-            &NodeRef::default(),
-            Callback::noop(),
-            Callback::noop(),
-            false,
-            &query,
-            Callback::noop(),
-            Callback::noop(),
-        );
 
-        assert_eq!(attribute(&table_wrapper, "class"), Some("table-scroll"));
-        let table = only_child_with_tag(&table_wrapper, "table");
-        assert_eq!(
-            attribute(table, "class"),
-            Some("table note-table search-result-table")
-        );
-        let thead = only_child_with_tag(table, "thead");
-        let header_row = only_child_with_tag(thead, "tr");
-        let headers = rendered_children(header_row)
-            .into_iter()
-            .filter(|child| matches!(child, VNode::VTag(tag) if tag.tag() == "th"))
-            .collect::<Vec<_>>();
-        assert_eq!(headers.len(), 7);
-        assert_eq!(
-            headers[1..]
-                .iter()
-                .flat_map(|header| visible_text(header))
-                .collect::<Vec<_>>(),
-            ["Score", "Title", "Labels", "Created", "Updated", "Actions"]
-        );
-        assert_eq!(attribute(headers[0], "class"), Some("col-select"));
-        let select_all = only_child_with_tag(headers[0], "input");
-        assert_eq!(
-            attribute(select_all, "aria-label"),
-            Some("Select all visible notes")
-        );
-        assert!(format!("{select_all:?}").contains("checked: Some(true)"));
+        assert_eq!(visible_text(&cell("score")), ["0.1235"]);
+        assert!(matches!(cell("title"), VNode::VComp(_)));
+        assert_eq!(attribute(&cell("labels"), "class"), Some("applied-labels"));
+        assert_eq!(visible_text(&cell("created")), ["2023-11-14 22:13"]);
+        assert_eq!(visible_text(&cell("updated")), ["2023-11-14 22:14"]);
 
-        let tbody = only_child_with_tag(table, "tbody");
-        let row = only_child_with_tag(tbody, "tr");
-        let cells = rendered_children(row)
-            .into_iter()
-            .filter(|child| matches!(child, VNode::VTag(tag) if tag.tag() == "td"))
-            .collect::<Vec<_>>();
-        assert_eq!(cells.len(), 7);
-        assert_eq!(attribute(cells[0], "class"), Some("col-select"));
-        let select_row = only_child_with_tag(cells[0], "input");
-        assert_eq!(
-            attribute(select_row, "class"),
-            Some("checkbox checkbox-primary")
-        );
-        assert_eq!(
-            attribute(select_row, "aria-label"),
-            Some("Select Matched note")
-        );
-        assert!(format!("{select_row:?}").contains("checked: Some(true)"));
-        assert_eq!(attribute(cells[1], "class"), Some("col-score"));
-        assert_eq!(visible_text(cells[1]), ["0.1235"]);
-        assert_eq!(attribute(cells[2], "class"), Some("col-title"));
-        assert!(matches!(
-            element_children(cells[2]).as_slice(),
-            [VNode::VComp(_)]
-        ));
-        let links = note_row_links("note-1", "Matched note", &query);
-        assert_eq!(
-            links.title.to,
-            Route::NoteShow {
-                id: "note-1".into()
-            }
-        );
-        assert_eq!(links.title.query, Some(query.clone()));
-        assert_eq!(visible_text(&links.title.children), ["Matched note"]);
-        assert_eq!(
-            links.view.to,
-            Route::NoteShow {
-                id: "note-1".into()
-            }
-        );
-        assert_eq!(links.view.query, Some(query.clone()));
-        assert_eq!(
-            links.edit.to,
-            Route::NoteEdit {
-                id: "note-1".into()
-            }
-        );
-        assert_eq!(links.edit.query, Some(query.clone()));
-        assert!(visible_text(cells[3]).contains(&"project: agent-note".to_string()));
-        assert_eq!(visible_text(cells[4]), ["2023-11-14 22:13"]);
-        assert_eq!(visible_text(cells[5]), ["2023-11-14 22:14"]);
-        let actions = only_child_with_tag(cells[6], "div");
-        let action_children = element_children(actions);
+        let actions = cell("actions");
+        let action_children = element_children(&actions);
         assert_eq!(action_children.len(), 3);
         assert!(matches!(action_children[0], VNode::VComp(_)));
         assert!(matches!(action_children[1], VNode::VComp(_)));
         assert_eq!(visible_text(action_children[2]), ["Remove"]);
-
-        let app_css = include_str!("../../app.css");
-        assert!(app_css.contains(".search-result-table {\n    min-width: 66rem;"));
-        assert!(app_css.contains(
-            ".col-score {\n    width: 6rem;\n    white-space: nowrap;\n    font-variant-numeric: tabular-nums;"
-        ));
+        assert_eq!(attribute(action_children[2], "disabled"), Some("disabled"));
     }
 
     #[test]
@@ -3866,6 +3916,7 @@ mod tests {
             page_size: 2,
             search: Some("match".into()),
             labels: Some("~project==agent-note".into()),
+            ..NotesQueryParams::default()
         };
 
         let page = search_result_page(3, 4, 2, &stale_query);
@@ -3874,40 +3925,6 @@ mod tests {
         assert_eq!(page.notes_query.page_size, stale_query.page_size);
         assert_eq!(page.notes_query.search, stale_query.search);
         assert_eq!(page.notes_query.labels, stale_query.labels);
-
-        let last_match = SearchResultSummary {
-            id: "note-3".into(),
-            title: "Last match".into(),
-            revision: 7,
-            score: 0.25,
-            labels: vec![("project".into(), "agent-note".into())],
-            created_at: 1_700_000_000,
-            updated_at: 1_700_000_060,
-        };
-        let hits = vec![last_match; 3];
-        let rendered = search_result_table(
-            &hits[page.start..page.end],
-            &HashSet::new(),
-            &NodeRef::default(),
-            Callback::noop(),
-            Callback::noop(),
-            false,
-            &page.notes_query,
-            Callback::noop(),
-            Callback::noop(),
-        );
-        let table = only_child_with_tag(&rendered, "table");
-        let tbody = only_child_with_tag(table, "tbody");
-        let row = only_child_with_tag(tbody, "tr");
-        let title_cell = rendered_children(row)
-            .into_iter()
-            .filter(|child| matches!(child, VNode::VTag(tag) if tag.tag() == "td"))
-            .nth(2)
-            .expect("scored row should have a title cell");
-        assert!(matches!(
-            element_children(title_cell).as_slice(),
-            [VNode::VComp(_)]
-        ));
 
         let links = note_row_links("note-3", "Last match", &page.notes_query);
         assert_eq!(links.title.query, Some(page.notes_query.clone()));
@@ -3972,6 +3989,8 @@ mod tests {
                 value: "draft".to_string(),
             }],
             invalid_labels: false,
+            scope: api::NoteScope::All,
+            invalid_scope: false,
         };
 
         assert_eq!(
@@ -3981,6 +4000,7 @@ mod tests {
                 page_size: 30,
                 search: Some("release notes".to_string()),
                 labels: Some("status=draft".to_string()),
+                ..NotesQueryParams::default()
             }
         );
     }

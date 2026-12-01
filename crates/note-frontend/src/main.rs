@@ -23,11 +23,22 @@ fn app() -> Html {
 
     html! {
         <BrowserRouter>
+            <AppLayout />
+        </BrowserRouter>
+    }
+}
+
+#[function_component(AppLayout)]
+fn app_layout() -> Html {
+    let full_width = use_route::<Route>() == Some(Route::Notes);
+
+    html! {
+        <div class={full_width.then_some("app-layout-wide")}>
             <AppBar />
             <main class="app">
                 <Switch<Route> render={switch} />
             </main>
-        </BrowserRouter>
+        </div>
     }
 }
 

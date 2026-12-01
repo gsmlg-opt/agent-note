@@ -1,11 +1,14 @@
-use std::{collections::HashSet, ops::Deref, rc::Rc};
+use std::{cell::Cell, collections::HashSet, ops::Deref, rc::Rc};
 
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
 use yew_duskmoon::Alert;
+use yew_router::prelude::*;
 
 use crate::api;
+use crate::components::directories::MoveNotesDialog;
 use crate::components::{icons, Modal};
+use crate::routes::{NotesQueryParams, Route};
 use crate::state::{
     stale_retry_blocked, DeletedNoteSummary, StaleRevisionGate, StaleRevisionGateAction,
 };
@@ -159,6 +162,8 @@ pub fn trash_page() -> Html {
     let selected = use_reducer(SelectionState::default);
     let loading = use_state(|| true);
     let error = use_state(|| None::<String>);
+    let move_entries = use_state(|| None::<Vec<api::MoveNoteEntry>>);
+    let move_notice = use_state(|| None::<(bool, String)>);
     let delete_target = use_state(|| None::<DeleteTarget>);
     let restore_target = use_state(|| None::<RestoreTarget>);
     let deleting = use_state(|| false);
@@ -167,6 +172,12 @@ pub fn trash_page() -> Html {
     let stale_revision_gate = use_reducer(StaleRevisionGate::default);
     let refresh_tick = use_state(|| 0usize);
     let select_all_ref = use_node_ref();
+    let (scope, invalid_scope) = use_location()
+        .map(|location| {
+            let state = crate::pages::notes::parse_notes_query(location.query_str());
+            (state.scope, state.invalid_scope)
+        })
+        .unwrap_or_default();
 
     {
         let notes = notes.clone();
@@ -175,38 +186,58 @@ pub fn trash_page() -> Html {
         let error = error.clone();
         let batch_delete_error = batch_delete_error.clone();
         let stale_revision_gate = stale_revision_gate.clone();
-        use_effect_with(*refresh_tick, move |_| {
-            let refresh_epoch = stale_revision_gate.refresh_epoch();
-            loading.set(true);
-            error.set(None);
-            wasm_bindgen_futures::spawn_local(async move {
-                match api::list_deleted_notes().await {
-                    Ok(next) => {
-                        let visible = next
-                            .iter()
-                            .map(|note| note.id.clone())
-                            .collect::<HashSet<_>>();
-                        selected.dispatch(SelectionAction::RetainVisible(visible));
-                        notes.set(next);
-                        error.set(None);
-                        batch_delete_error.set(None);
-                        stale_revision_gate.dispatch(StaleRevisionGateAction::RefreshFinished {
-                            started_epoch: refresh_epoch,
-                            succeeded: true,
-                        });
+        use_effect_with(
+            (*refresh_tick, scope.clone(), invalid_scope),
+            move |(_, scope, invalid_scope)| {
+                let active = Rc::new(Cell::new(true));
+                let request_active = active.clone();
+                let scope = scope.clone();
+                let invalid_scope = *invalid_scope;
+                let refresh_epoch = stale_revision_gate.refresh_epoch();
+                loading.set(true);
+                error.set(None);
+                wasm_bindgen_futures::spawn_local(async move {
+                    let result = if invalid_scope {
+                        Err("Invalid directory scope in URL.".to_owned())
+                    } else {
+                        api::list_deleted_notes(&scope).await
+                    };
+                    if !request_active.get() {
+                        return;
                     }
-                    Err(message) => {
-                        stale_revision_gate.dispatch(StaleRevisionGateAction::RefreshFinished {
-                            started_epoch: refresh_epoch,
-                            succeeded: false,
-                        });
-                        error.set(Some(message));
+                    match result {
+                        Ok(next) => {
+                            let visible = next
+                                .iter()
+                                .map(|note| note.id.clone())
+                                .collect::<HashSet<_>>();
+                            selected.dispatch(SelectionAction::RetainVisible(visible));
+                            notes.set(next);
+                            error.set(None);
+                            batch_delete_error.set(None);
+                            stale_revision_gate.dispatch(
+                                StaleRevisionGateAction::RefreshFinished {
+                                    started_epoch: refresh_epoch,
+                                    succeeded: true,
+                                },
+                            );
+                        }
+                        Err(message) => {
+                            notes.set(Vec::new());
+                            stale_revision_gate.dispatch(
+                                StaleRevisionGateAction::RefreshFinished {
+                                    started_epoch: refresh_epoch,
+                                    succeeded: false,
+                                },
+                            );
+                            error.set(Some(message));
+                        }
                     }
-                }
-                loading.set(false);
-            });
-            || ()
-        });
+                    loading.set(false);
+                });
+                move || active.set(false)
+            },
+        );
     }
 
     {
@@ -232,6 +263,55 @@ pub fn trash_page() -> Html {
             refresh_tick.set((*refresh_tick).saturating_add(1));
         })
     };
+
+    let on_move = {
+        let move_entries = move_entries.clone();
+        let move_notice = move_notice.clone();
+        let selected = selected.clone();
+        let notes = notes.clone();
+        Callback::from(move |_| {
+            let entries = notes
+                .iter()
+                .filter(|note| selected.contains(&note.id))
+                .map(|note| api::MoveNoteEntry {
+                    note_id: note.id.clone(),
+                    expected_placement_revision: note.location.placement_revision,
+                })
+                .collect::<Vec<_>>();
+            if !entries.is_empty() && entries.len() <= 100 {
+                move_notice.set(None);
+                move_entries.set(Some(entries));
+            }
+        })
+    };
+
+    let move_dialog = move_entries.as_ref().map(|entries| {
+        let on_close = {
+            let move_entries = move_entries.clone();
+            Callback::from(move |_| move_entries.set(None))
+        };
+        let on_finished = {
+            let move_entries = move_entries.clone();
+            let refresh_tick = refresh_tick.clone();
+            let move_notice = move_notice.clone();
+            let selected = selected.clone();
+            let loading = loading.clone();
+            Callback::from(move |result: Result<(), api::DirectoryError>| {
+                move_entries.set(None);
+                selected.dispatch(SelectionAction::Replace(HashSet::new()));
+                let stale = result.is_err();
+                let message = if stale {
+                    "The note placement changed. The latest state is loading. Review it before retrying."
+                } else {
+                    "Selected notes moved within Trash."
+                };
+                move_notice.set(Some((stale, message.to_owned())));
+                loading.set(true);
+                refresh_tick.set((*refresh_tick).saturating_add(1));
+            })
+        };
+        html! { <MoveNotesDialog entries={entries.clone()} {on_close} {on_finished} /> }
+    });
 
     let on_select_all = {
         let notes = notes.clone();
@@ -560,14 +640,31 @@ pub fn trash_page() -> Html {
 
     html! {
         <section class="stack">
+            <div class="stack" inert={move_entries.is_some()}>
             <div class="page-head">
                 <div>
                     <h2 class="page-title">{ "Trash" }</h2>
                     <p class="page-hint">{ "Notes in Trash are automatically and permanently deleted after 90 days." }</p>
+                    if scope != api::NoteScope::All {
+                        <p class="page-hint">{ "Showing Trash for the selected directory." }</p>
+                    }
                 </div>
-                <button type="button" class="btn btn-ghost btn-icon" title="Refresh" aria-label="Refresh Trash" onclick={on_refresh}>
-                    { icons::refresh() }
-                </button>
+                <div class="row-actions">
+                    if let api::NoteScope::Directory { id, .. } = &scope {
+                        <Link<Route, NotesQueryParams> to={Route::Notes} query={Some(NotesQueryParams {
+                            scope: Some("directory".into()), directory_id: Some(id.clone()),
+                            ..NotesQueryParams::default()
+                        })} classes={classes!("btn", "btn-outline")}>{ "Back to directory" }</Link<Route, NotesQueryParams>>
+                    }
+                    if scope != api::NoteScope::All || invalid_scope {
+                        <Link<Route> to={Route::Trash} classes={classes!("btn", "btn-outline")}>
+                            { "All Trash" }
+                        </Link<Route>>
+                    }
+                    <button type="button" class="btn btn-ghost btn-icon" title="Refresh" aria-label="Refresh Trash" onclick={on_refresh}>
+                        { icons::refresh() }
+                    </button>
+                </div>
             </div>
 
             if let Some(message) = &*error {
@@ -578,6 +675,12 @@ pub fn trash_page() -> Html {
                 <Alert variant={Some("error".to_string())}><span>{ message.clone() }</span></Alert>
             }
 
+            if let Some((stale, message)) = &*move_notice {
+                <Alert variant={Some(if *stale { "warning" } else { "success" }.to_string())}>
+                    <span role="status">{ message.clone() }</span>
+                </Alert>
+            }
+
             if stale_revision_gate.conflict_notice_visible() {
                 <Alert variant={Some("error".to_string())}>
                     <span>{ "Trash changed after it was loaded. Reload Trash before retrying mutations." }</span>
@@ -586,14 +689,19 @@ pub fn trash_page() -> Html {
 
             if *loading {
                 <p class="loading">{ "Loading..." }</p>
-            } else if notes.is_empty() {
+            } else if notes.is_empty() && error.is_none() {
                 <p class="empty">{ "Trash is empty." }</p>
-            } else {
+            } else if error.is_none() {
                 <div class="trash-toolbar">
                     <span class="trash-selection-count" role="status">
                         { format!("{} selected", selected.len()) }
                     </span>
                     <div class="row-actions">
+                        <button type="button" class="btn btn-outline" onclick={on_move}
+                            disabled={selected.is_empty() || selected.len() > 100 || *restoring || *deleting || stale_revision_gate.blocked()}
+                            title={(selected.len() > 100).then_some("Select at most 100 notes to move at a time")}>
+                            { "Move selected" }
+                        </button>
                         <button
                             type="button"
                             class="btn btn-primary"
@@ -628,7 +736,8 @@ pub fn trash_page() -> Html {
                     on_select_all,
                 ) }
             }
-
+            </div>
+            { move_dialog.unwrap_or_default() }
             { restore_modal }
             { delete_modal }
         </section>
@@ -797,6 +906,7 @@ mod tests {
             updated_at: 0,
             deleted_at: 0,
             revision: 1,
+            location: Default::default(),
         }
     }
 

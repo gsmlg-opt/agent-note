@@ -37,7 +37,7 @@ pub fn app_bar() -> Html {
                         width="24"
                         height="24"
                     />
-                    <span>{ "agent-note" }</span>
+                    <span>{ "Agent Note" }</span>
                 </Link<Route>>
                 <nav class="app-nav-group" aria-label="Primary navigation">
                     <div class="app-nav">

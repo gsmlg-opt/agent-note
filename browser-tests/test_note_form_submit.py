@@ -37,6 +37,8 @@ class MockApi:
             if parse_qs(urlparse(request.url).query).get("include_usage") == ["true"]:
                 body = [dict(label, note_count=self.label_counts.get(label["key"], 0))
                         for label in self.labels]
+        elif method == "GET" and path == "/api/directories":
+            body = {"directories": [], "total": 0, "root_directory_id": "00000000-0000-0000-0000-000000000000"}
         elif method == "GET" and path == "/api/notes/count":
             body = {"total": 1}
         elif method == "GET" and path == "/api/notes":

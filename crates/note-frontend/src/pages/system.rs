@@ -660,7 +660,7 @@ pub fn system_page(props: &SystemPageProps) -> Html {
                 <div class="system-section-head">
                     <div>
                         <h3 id="backup-title">{ "Backup" }</h3>
-                        <p>{ "Download all notes, labels, and attachments as a compressed archive." }</p>
+                        <p>{ "Download all notes, labels, attachments, directories, and note placements as a compressed archive." }</p>
                     </div>
                     <a class="btn btn-outline" href="/api/system/backup" download="">
                         { icons::download() }

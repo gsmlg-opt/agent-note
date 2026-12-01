@@ -113,9 +113,9 @@ dependencies = [
 
 [[package]]
 name = "code-engine"
-version = "0.11.2"
+version = "2.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34205028acdba885b8fd194bf1d208213fc1c97d84e28adb63be79547b9b8f13"
+checksum = "b47f6170a278cea8d448060e113d8c4183fadfe3f50f49de7c96bf023ffa32a5"
 dependencies = [
  "js-sys",
  "serde",
@@ -1559,12 +1559,13 @@ dependencies = [
 
 [[package]]
 name = "yew-duskmoon"
-version = "0.11.2"
+version = "2.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67009fae6a8ff60d049c89d470cbb3d6c9d9514ab4e789fb00b0d6b5c1485fec"
+checksum = "f4ea34deba7df010bebf9301479a41607f1775a1ba2d353bcb17a114d304a969"
 dependencies = [
  "code-engine",
  "htmlize",
+ "js-sys",
  "log",
  "pulldown-cmark",
  "serde",

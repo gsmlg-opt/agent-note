@@ -10,6 +10,9 @@ use std::fmt;
 
 use crate::export::{PdfExportError, PdfExportRequest};
 
+mod directories;
+pub use directories::*;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub struct ExportCapabilities {
     pub markdown: bool,
@@ -424,6 +427,8 @@ struct SearchResultDto {
     labels: Vec<(String, String)>,
     created_at: i64,
     updated_at: i64,
+    #[serde(flatten)]
+    location: NoteLocation,
 }
 
 impl From<SearchResultDto> for SearchResultSummary {
@@ -432,6 +437,7 @@ impl From<SearchResultDto> for SearchResultSummary {
             id: dto.id,
             title: dto.title,
             revision: dto.revision,
+            location: dto.location,
             // Guard against a non-finite score from a malformed payload (breaks PartialEq/render).
             score: if dto.score.is_finite() {
                 dto.score
@@ -476,11 +482,13 @@ pub async fn search_filtered(
     query: &str,
     limit: usize,
     filters: &[LabelFilter],
+    scope: &NoteScope,
 ) -> Result<Vec<SearchResultSummary>, String> {
     let mut body = serde_json::json!({ "query": query, "limit": limit });
     if let Some(selector) = label_filter_selector(filters) {
         body["label"] = serde_json::Value::String(selector);
     }
+    scope.apply_to_body(&mut body);
     // POST, not GET: the browser Fetch API forbids a body on GET requests, and search params go in
     // the JSON body. note-server's /api/notes/search is registered as POST for this reason.
     let resp = Request::post("/api/notes/search")
@@ -502,17 +510,21 @@ pub async fn save_note(
     content: &str,
     attachments: &[NoteAttachment],
     labels: &[(String, String)],
+    directory_id: Option<&str>,
 ) -> Result<String, String> {
     let attachments = attachments
         .iter()
         .map(NoteAttachmentRequestDto::from)
         .collect::<Vec<_>>();
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "title": title,
         "content": content,
         "attachments": attachments,
         "labels": labels
     });
+    if let Some(directory_id) = directory_id {
+        body["directory_id"] = Value::from(directory_id);
+    }
     #[derive(Deserialize)]
     struct SaveResp {
         id: String,
@@ -610,6 +622,10 @@ struct NoteDto {
     #[serde(default)]
     updated_at: i64,
     revision: i64,
+    #[serde(flatten)]
+    location: NoteLocation,
+    #[serde(default)]
+    breadcrumbs: Vec<DirectoryCrumb>,
 }
 
 #[derive(Deserialize)]
@@ -622,6 +638,25 @@ struct NoteListDto {
     #[serde(default)]
     updated_at: i64,
     revision: i64,
+    #[serde(flatten)]
+    location: NoteLocation,
+}
+
+impl From<NoteListDto> for NoteSummary {
+    fn from(note: NoteListDto) -> Self {
+        Self {
+            id: note.id,
+            title: note.title,
+            content: String::new(),
+            attachments: Vec::new(),
+            labels: note.labels,
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+            revision: note.revision,
+            location: note.location,
+            breadcrumbs: Vec::new(),
+        }
+    }
 }
 
 pub struct NotesPage {
@@ -689,7 +724,12 @@ pub enum DashboardFetch {
     NotModified,
 }
 
-fn notes_list_url(filters: &[LabelFilter], limit: Option<usize>, offset: Option<usize>) -> String {
+fn notes_list_url(
+    filters: &[LabelFilter],
+    limit: Option<usize>,
+    offset: Option<usize>,
+    scope: &NoteScope,
+) -> String {
     let mut params = Vec::new();
     if let Some(selector) = label_filter_selector(filters) {
         params.push(format!("label={}", urlencoding::encode(&selector)));
@@ -700,6 +740,7 @@ fn notes_list_url(filters: &[LabelFilter], limit: Option<usize>, offset: Option<
     if let Some(offset) = offset {
         params.push(format!("offset={offset}"));
     }
+    scope.apply_to_query(&mut params);
     if params.is_empty() {
         "/api/notes".to_string()
     } else {
@@ -707,10 +748,16 @@ fn notes_list_url(filters: &[LabelFilter], limit: Option<usize>, offset: Option<
     }
 }
 
-fn notes_count_url(filters: &[LabelFilter]) -> String {
-    match label_filter_selector(filters) {
-        Some(selector) => format!("/api/notes/count?label={}", urlencoding::encode(&selector)),
-        None => "/api/notes/count".to_string(),
+fn notes_count_url(filters: &[LabelFilter], scope: &NoteScope) -> String {
+    let mut params = Vec::new();
+    if let Some(selector) = label_filter_selector(filters) {
+        params.push(format!("label={}", urlencoding::encode(&selector)));
+    }
+    scope.apply_to_query(&mut params);
+    if params.is_empty() {
+        "/api/notes/count".to_string()
+    } else {
+        format!("/api/notes/count?{}", params.join("&"))
     }
 }
 
@@ -718,31 +765,23 @@ async fn fetch_note_summaries(
     filters: &[LabelFilter],
     limit: usize,
     offset: usize,
+    scope: &NoteScope,
 ) -> Result<Vec<NoteSummary>, String> {
-    let url = notes_list_url(filters, Some(limit), Some(offset));
+    let url = notes_list_url(filters, Some(limit), Some(offset), scope);
     let resp = Request::get(&url).send().await.map_err(|e| e.to_string())?;
     let dtos: Vec<NoteListDto> = ok_or_body_error(resp)
         .await?
         .json()
         .await
         .map_err(|e| e.to_string())?;
-    Ok(dtos
-        .into_iter()
-        .map(|d| NoteSummary {
-            id: d.id,
-            title: d.title,
-            content: String::new(),
-            attachments: vec![],
-            labels: d.labels,
-            created_at: d.created_at,
-            updated_at: d.updated_at,
-            revision: d.revision,
-        })
-        .collect())
+    Ok(dtos.into_iter().map(NoteSummary::from).collect())
 }
 
-pub async fn count_notes_filtered(filters: &[LabelFilter]) -> Result<usize, String> {
-    let resp = Request::get(&notes_count_url(filters))
+pub async fn count_notes_filtered(
+    filters: &[LabelFilter],
+    scope: &NoteScope,
+) -> Result<usize, String> {
+    let resp = Request::get(&notes_count_url(filters, scope))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -776,9 +815,10 @@ pub async fn list_notes_page(
     filters: &[LabelFilter],
     limit: usize,
     offset: usize,
+    scope: &NoteScope,
 ) -> Result<NotesPage, String> {
-    let notes = fetch_note_summaries(filters, limit, offset).await?;
-    let total = count_notes_filtered(filters).await?;
+    let notes = fetch_note_summaries(filters, limit, offset, scope).await?;
+    let total = count_notes_filtered(filters, scope).await?;
 
     Ok(NotesPage { notes, total })
 }
@@ -806,6 +846,8 @@ pub async fn get_note(id: &str) -> Result<NoteSummary, String> {
         created_at: d.created_at,
         updated_at: d.updated_at,
         revision: d.revision,
+        location: d.location,
+        breadcrumbs: d.breadcrumbs,
     })
 }
 
@@ -978,13 +1020,19 @@ struct TrashNoteDto {
     updated_at: i64,
     deleted_at: i64,
     revision: i64,
+    #[serde(flatten)]
+    location: NoteLocation,
 }
 
-pub async fn list_deleted_notes() -> Result<Vec<DeletedNoteSummary>, String> {
-    let resp = Request::get("/api/trash")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+pub async fn list_deleted_notes(scope: &NoteScope) -> Result<Vec<DeletedNoteSummary>, String> {
+    let mut params = Vec::new();
+    scope.apply_to_query(&mut params);
+    let url = if params.is_empty() {
+        "/api/trash".to_owned()
+    } else {
+        format!("/api/trash?{}", params.join("&"))
+    };
+    let resp = Request::get(&url).send().await.map_err(|e| e.to_string())?;
     let notes: Vec<TrashNoteDto> = ok_or_body_error(resp)
         .await?
         .json()
@@ -1000,6 +1048,7 @@ pub async fn list_deleted_notes() -> Result<Vec<DeletedNoteSummary>, String> {
             updated_at: note.updated_at,
             deleted_at: note.deleted_at,
             revision: note.revision,
+            location: note.location,
         })
         .collect())
 }
@@ -1332,6 +1381,7 @@ mod tests {
             updated_at: 0,
             deleted_at: 0,
             revision: 8,
+            location: NoteLocation::default(),
         }];
         assert_eq!(
             restore_notes_body(&notes),
@@ -1514,6 +1564,7 @@ mod tests {
             labels: vec![("project".into(), "agent-note".into())],
             created_at: 1_700_000_000,
             updated_at: 1_700_000_060,
+            location: NoteLocation::default(),
         };
 
         let summary: SearchResultSummary = result.into();

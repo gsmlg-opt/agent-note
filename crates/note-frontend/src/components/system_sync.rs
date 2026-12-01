@@ -457,6 +457,7 @@ pub fn system_sync(props: &SystemSyncProps) -> Html {
                 <div>
                     <h3 id="sync-title">{ "GaoNote sync" }</h3>
                     <p>{ "Sync matching notes and attachments in both directions. The latest complete version wins." }</p>
+                    <p>{ "Directories and note placements stay on this Agent Note instance. Notes received for the first time start in Unfiled." }</p>
                 </div>
                 <label class="system-toggle">
                     <input type="checkbox" class="toggle" checked={props.value.enabled}

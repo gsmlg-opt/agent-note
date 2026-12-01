@@ -52,3 +52,10 @@ uv run --no-project --with playwright==1.59.0 python browser-tests/test_note_for
 ```
 
 Omit `--executable` when using Playwright's matching browser installation. `--case new_note` runs one case; screenshots of failures and `browser-result.json` default to `/tmp/agent-note-form-submit-browser`.
+
+The directory check covers navigation, directory management, note creation and placement, scoped search, stale move recovery, scoped Trash, and the mobile layout. It runs against the compiled frontend with browser-local API fixtures.
+
+```sh
+uv run --no-project --with playwright==1.59.0 python browser-tests/test_directories.py \
+  --base-url http://127.0.0.1:6221 --executable /run/current-system/sw/bin/chromium
+```

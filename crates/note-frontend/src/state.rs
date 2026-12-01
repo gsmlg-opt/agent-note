@@ -6,6 +6,8 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 use yew::Reducible;
 
+use crate::api::{DirectoryCrumb, NoteLocation};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachmentContent {
     Text(String),
@@ -32,6 +34,8 @@ pub struct NoteSummary {
     pub created_at: i64,
     pub updated_at: i64,
     pub revision: i64,
+    pub location: NoteLocation,
+    pub breadcrumbs: Vec<DirectoryCrumb>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +47,7 @@ pub struct DeletedNoteSummary {
     pub updated_at: i64,
     pub deleted_at: i64,
     pub revision: i64,
+    pub location: NoteLocation,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +55,7 @@ pub struct SearchResultSummary {
     pub id: String,
     pub title: String,
     pub revision: i64,
+    pub location: NoteLocation,
     /// Fused RRF rank-fusion score — label it as such in the UI, not "similarity" (docs/design.md §7).
     pub score: f32,
     pub labels: Vec<(String, String)>,

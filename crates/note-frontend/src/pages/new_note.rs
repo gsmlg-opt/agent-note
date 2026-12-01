@@ -32,10 +32,19 @@ fn initial_labels_from_filters(filters: &[LabelFilter]) -> Vec<(String, String)>
 #[function_component(NewNotePage)]
 pub fn new_note_page() -> Html {
     let navigator = use_navigator().expect("router navigator");
-    let initial_labels = use_location()
-        .map(|location| crate::pages::notes::parse_notes_query(location.query_str()))
+    let notes_state =
+        use_location().map(|location| crate::pages::notes::parse_notes_query(location.query_str()));
+    let initial_labels = notes_state
+        .as_ref()
         .map(|state| initial_labels_from_filters(&state.labels))
         .unwrap_or_default();
+    let directory_id = notes_state
+        .as_ref()
+        .and_then(|state| state.scope.directory_id().map(str::to_owned));
+    let return_query = notes_state
+        .as_ref()
+        .filter(|state| state.scope != api::NoteScope::All)
+        .map(crate::pages::notes::notes_query_params);
     // Registered label keys used to populate the label-key suggestions.
     let available_labels = use_state(Vec::<LabelKey>::new);
     let error = use_state(|| None::<String>);
@@ -72,9 +81,25 @@ pub fn new_note_page() -> Html {
                 let navigator = navigator.clone();
                 let error = error.clone();
                 let submitting = submitting.clone();
+                let directory_id = directory_id.clone();
+                let return_query = return_query.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    match api::save_note(&title, &content, &attachments, &labels).await {
-                        Ok(_) => navigator.push(&Route::Notes),
+                    match api::save_note(
+                        &title,
+                        &content,
+                        &attachments,
+                        &labels,
+                        directory_id.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            if let Some(query) = return_query {
+                                let _ = navigator.push_with_query(&Route::Notes, query);
+                            } else {
+                                navigator.push(&Route::Notes);
+                            }
+                        }
                         Err(e) => {
                             error.set(Some(e));
                             submitting.set(false);
@@ -90,12 +115,19 @@ pub fn new_note_page() -> Html {
             if let Some(err) = &*error {
                 <Alert variant={Some("error".to_string())}><span>{ err.clone() }</span></Alert>
             }
-            <NoteEditor
-                available_labels={(*available_labels).clone()}
-                {initial_labels}
-                submitting={*submitting}
-                {on_submit}
-            />
+            if notes_state.as_ref().is_some_and(|state| state.invalid_scope) {
+                <Alert variant={Some("error".to_string())}>
+                    <span>{ "Invalid directory scope in URL. Open Notes and choose where to file this note." }</span>
+                </Alert>
+                <Link<Route> to={Route::Notes} classes={classes!("btn", "btn-outline")}>{ "Open Notes" }</Link<Route>>
+            } else {
+                <NoteEditor
+                    available_labels={(*available_labels).clone()}
+                    {initial_labels}
+                    submitting={*submitting}
+                    {on_submit}
+                />
+            }
         </section>
     }
 }

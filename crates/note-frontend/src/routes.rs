@@ -71,6 +71,26 @@ pub struct NotesQueryParams {
     pub search: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recursive: Option<bool>,
+}
+
+impl Default for NotesQueryParams {
+    fn default() -> Self {
+        Self {
+            current: 1,
+            page_size: DEFAULT_NOTES_PAGE_SIZE,
+            search: None,
+            labels: None,
+            scope: None,
+            directory_id: None,
+            recursive: None,
+        }
+    }
 }
 
 impl NotesQueryParams {
@@ -367,7 +387,7 @@ mod tests {
             current: 0,
             page_size: 17,
             search: None,
-            labels: None,
+            ..NotesQueryParams::default()
         };
 
         assert_eq!(query.validated(), None);
@@ -380,6 +400,7 @@ mod tests {
             page_size: 30,
             search: Some("release notes".to_string()),
             labels: Some("status=draft".to_string()),
+            ..NotesQueryParams::default()
         };
 
         assert_eq!(query.clone().validated(), Some(query));

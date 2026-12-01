@@ -206,6 +206,7 @@ pub(crate) fn category_notes_query(key: &str, value: &str) -> NotesQueryParams {
             operator: "==".into(),
             value: value.into(),
         }]),
+        ..NotesQueryParams::default()
     }
 }
 
